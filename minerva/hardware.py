@@ -16,8 +16,8 @@ from . import engines, store
 PART_NAMES = {
     "0xd05": "Cortex-A55", "0xd41": "Cortex-A78", "0xd07": "Cortex-A57",
     "0xd08": "Cortex-A72", "0xd09": "Cortex-A73", "0xd0a": "Cortex-A75",
-    "0x31": "Cortex-A715", "0x32": "Cortex-A510", "0x33": "Cortex-X3",
-    "0x34": "Cortex-A715", "0x51": "Cortex-X4", "0x802": "Cortex-X925",
+    "0xd4d": "Cortex-A715", "0xd46": "Cortex-A510", "0xd4e": "Cortex-X3",
+    "0x51": "Cortex-X4", "0x802": "Cortex-X925",
 }
 
 

@@ -5,7 +5,7 @@ import json
 import statistics
 import time
 
-from . import hardware, quality, store, thermal
+from . import budget, gguf, hardware, quality, store, thermal
 from .autotuner import RuntimeAutotuner
 from .unified_controller import UnifiedController
 
@@ -71,28 +71,53 @@ def compare_static_adaptive(model: str, *, engine: str = "llama-server",
                             repeats: int = 3) -> dict:
     cases = quality.prompts()[:prompts]
     best = RuntimeAutotuner.best(model, engine)
-    static_cfg = dict(best["config"]) if best else {
+    base = dict(best["config"]) if best and best["config"].get("model") else {
         "model": model, "ctx": ctx, "kv_dtype": "f16", "flash_attn": True,
         "mmap": False, "threads": 4, "threads_batch": 4,
         "batch": 512, "ubatch": 128, "seed": 42,
     }
+    base.setdefault("ctx", ctx)
+    base["model"] = model
+    info = gguf.analyze(model)
+    bm = budget.BudgetManager(info, engine=engine)
+    for _ in range(4):
+        if bm.assess(base)["level"] != "danger":
+            break
+        base["ctx"] = max(256, int(base.get("ctx", ctx)) // 2)
+        base["kv_dtype"] = "q8_0"
+        base["batch"] = 128
+        base["ubatch"] = 32
     out = {}
     for label, adaptive in (("static", False), ("adaptive", True)):
-        ctrl = UnifiedController(model, engine=engine, max_restarts=1,
-                                 max_session_restarts=4)
-        if not adaptive:
-            ctrl.config = static_cfg
+        ctrl = UnifiedController(
+            model, engine=engine, max_restarts=1, max_session_restarts=4,
+            adapt_enabled=adaptive, lock_config=not adaptive
+        )
+        ctrl.config = dict(base)
         rows = []
+        used_configs = []
         try:
             for prompt in cases:
                 for _ in range(repeats):
                     r = ctrl.generate(prompt, n_predict=16, stream=False)
+                    used_configs.append({
+                        "ctx": ctrl.config.get("ctx"),
+                        "kv": ctrl.config.get("kv_dtype"),
+                        "threads": ctrl.config.get("threads"),
+                        "batch": ctrl.config.get("batch"),
+                    })
                     if r.get("ok"):
                         rows.append(r["metrics"])
         finally:
             ctrl.close()
         metrics = {
             "mode": label, "requests": len(rows),
+            "ctx": ctrl.config.get("ctx"),
+            "kv": ctrl.config.get("kv_dtype"),
+            "threads": ctrl.config.get("threads"),
+            "batch": ctrl.config.get("batch"),
+            "used_configs": used_configs,
+            "config": ctrl.config,
             "rss_mb": _med([r.get("actual_mb") or r.get("peak_rss_mb") or 0
                             for r in rows]),
             "tps": _med([r.get("tps") or 0 for r in rows]),

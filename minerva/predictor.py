@@ -15,6 +15,7 @@ FEATURE_NAMES = [
     "intercept", "model_mb", "params_b", "kv_mb", "ctx_k",
     "no_mmap", "flash_attn", "threads", "batch_k", "available_mb",
     "engine_cli", "engine_ollama", "cores", "freq_khz", "thermal_hot",
+    "hw_known",
 ]
 ENGINE_FLAGS = {"llama-server": (0.0, 0.0), "llama-cli": (1.0, 0.0),
                 "ollama": (0.0, 1.0)}
@@ -43,6 +44,7 @@ def features(info: dict, cfg: dict, available_mb: float = 0.0,
         float((hw or {}).get("freq_mhz", 0) or 0) / 1000.0,
         1.0 if str((hw or {}).get("thermal_status", "")).startswith(
             ("thermal", "hot")) else 0.0,
+        1.0 if (hw or {}).get("cores", 0) else 0.0,
     ]
 
 
@@ -275,13 +277,15 @@ def fit_final(model: str | None = None) -> dict:
         margin = 256.0
     if model == "analytic":
         fit = {"model": "analytic", "features": FEATURE_NAMES,
-               "ref_ctx": 2048, "margin_mb": 256.0, "samples": 0}
+               "ref_ctx": 2048, "margin_mb": 256.0, "samples": 0,
+               "max_model_mb": 0.0}
         _CACHE["fit"] = fit
         return fit
     data = load_samples()
     if not data:
         fit = {"model": "analytic", "features": FEATURE_NAMES,
-               "ref_ctx": 2048, "margin_mb": 256.0, "samples": 0}
+               "ref_ctx": 2048, "margin_mb": 256.0, "samples": 0,
+               "max_model_mb": 0.0}
         _CACHE["fit"] = fit
         return fit
     X = [s["x"] for s in data]
@@ -289,7 +293,8 @@ def fit_final(model: str | None = None) -> dict:
     ref_ctx = int(statistics.median([s["x"][4] * 1000 for s in data])) or 1024
     fit: dict = {"model": model, "features": FEATURE_NAMES,
                  "ref_ctx": ref_ctx, "margin_mb": round(margin, 1),
-                 "samples": len(data)}
+                 "samples": len(data),
+                 "max_model_mb": max(s["x"][1] for s in data)}
     if model == "interaction":
         fit["coefficients"] = [round(c, 4) for c in _fit_linear(X, y, True)]
     elif model == "linear":
@@ -349,12 +354,16 @@ def predict_peak(info: dict, cfg: dict, available_mb: float = 0.0,
                  engine: str = "llama-server",
                  hw: dict | None = None) -> dict:
     fit = fit_final()
-    if fit["model"] == "analytic":
-        point = analytic_peak(info, cfg, engine)
+    analytic = analytic_peak(info, cfg, engine)
+    if (fit["model"] == "analytic"
+            or info["size_mb"] > fit.get("max_model_mb", 0) * 1.3):
+        # Never extrapolate a small-model kNN to a much larger model.
+        point = analytic
     else:
-        point = (_predict_with(
+        statistical = (_predict_with(
             fit, features(info, cfg, available_mb, engine, hw))
             + kv_delta_mb(info, cfg, fit["ref_ctx"]))
+        point = max(statistical, analytic * 0.7)
     value = point + fit["margin_mb"] if conservative else point
     return {
         "point_mb": round(point, 1),

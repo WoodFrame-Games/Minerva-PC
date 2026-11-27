@@ -16,10 +16,15 @@ from .controller import AdaptiveController
 class UnifiedController(AdaptiveController):
     def __init__(self, model: str, *, engine: str = "llama-server",
                  reserve_mb: int = 256, safety: float = 0.9,
-                 max_restarts: int = 2, max_session_restarts: int | None = None):
+                 max_restarts: int = 2, max_session_restarts: int | None = None,
+                 restart_cooldown_s: int = 300, adapt_enabled: bool = True,
+                 lock_config: bool = False):
         super().__init__(model, reserve_mb=reserve_mb, safety=safety,
                          max_restarts=max_restarts,
-                         max_session_restarts=max_session_restarts)
+                         max_session_restarts=max_session_restarts,
+                         restart_cooldown_s=restart_cooldown_s,
+                         adapt_enabled=adapt_enabled,
+                         lock_config=lock_config)
         self.desc = model_catalog.describe(model)
         if not model_catalog.supports(self.desc, engine):
             raise ValueError(
@@ -76,14 +81,16 @@ class UnifiedController(AdaptiveController):
 
     def _adapt_runtime(self, hw: dict, metrics: dict) -> None:
         """Re-tune threads/batch between requests and restart only if needed."""
+        if not self.adapt_enabled or self.lock_config:
+            return
         from . import hardware
         snap = hardware.snapshot()
         status = self.thermal_tracker.observe(
             metrics.get("tps"),
-            cpu_pct=(self.monitor.summary().get("process_cpu_pct", 0)
-                     if self.monitor else 0.0),
+            cpu_pct=(self.monitor.last_proc_cpu_pct if self.monitor else 0.0),
             available_mb=hw.get("available_mb", 0),
             mem_budget_mb=hw.get("budget_mb", 0),
+            baseline_available_mb=self.baseline_available_mb,
             freq_mhz=snap.get("freq_mean_mhz"),
             temp_c=(snap.get("thermal_c") or [None])[0],
         )
@@ -115,8 +122,16 @@ class UnifiedController(AdaptiveController):
                 "batch": batch["batch"], "ubatch": batch["ubatch"],
             })
         assessment = self.budget.assess(desired)
-        risky = assessment["level"] == "danger"
-        if not changed and not risky:
+        if assessment["level"] == "danger":
+            # Never restart *into* a config the guard rejected.
+            cheaper = self._recommend(force_cheaper=True)
+            if self.budget.assess(cheaper)["level"] == "danger":
+                self._event("error",
+                            "runtime adaptation skipped: no safe config found")
+                return
+            desired = cheaper
+            changed = True
+        if not changed:
             return
         if (self.restarts >= self.max_restarts
                 or self.total_restarts >= self.max_session_restarts):
@@ -124,7 +139,8 @@ class UnifiedController(AdaptiveController):
             return
         self._event("warn",
                     f"runtime adaptation: {status['status']}, "
-                    f"threads={threads}, batch={batch['batch']}")
+                    f"threads={desired.get('threads')}, "
+                    f"batch={desired.get('batch')}")
         self._stop()
         self.config = desired
         self._bump_restart("runtime adaptation")
@@ -178,7 +194,7 @@ class UnifiedController(AdaptiveController):
                 }
                 hw["efficiency"] = efficiency.analyze(
                     metrics,
-                    cpu_pct=(self.monitor.summary().get("process_cpu_pct", 0)
+                    cpu_pct=(self.monitor.last_proc_cpu_pct
                              if self.monitor else 0.0),
                     thermal_status=thermal.read()["status"],
                     n_predict=n_predict,

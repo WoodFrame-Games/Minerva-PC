@@ -32,7 +32,8 @@ def analyze(metrics: dict, *, cpu_pct: float = 0.0,
         "efficiency_score": round(
             min(1.0, tps / 40.0) * 0.5
             + max(0.0, 1 - rss / 4096.0) * 0.3
-            + (0.2 if thermal_status == "stable" else 0.0), 3),
+            + (0.2 if thermal_status in ("stable", "normal", "unknown")
+               else 0.0), 3),
     }
 
 

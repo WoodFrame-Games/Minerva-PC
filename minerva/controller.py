@@ -17,6 +17,8 @@ class AdaptiveController:
     def __init__(self, model: str, *, reserve_mb: int = 256,
                  safety: float = 0.9, max_restarts: int = 2,
                  max_session_restarts: int | None = None,
+                 restart_cooldown_s: int = 300,
+                 adapt_enabled: bool = True, lock_config: bool = False,
                  bin_path: str | None = None):
         self.model = model
         self.info = gguf.analyze(model)
@@ -28,6 +30,11 @@ class AdaptiveController:
                                      else max(2, max_restarts * 2))
         self.restarts = 0          # reset for every request
         self.total_restarts = 0    # cumulative journal counter
+        self.restart_cooldown_s = max(5, int(restart_cooldown_s))
+        self.last_restart_at: float | None = None
+        self.adapt_enabled = adapt_enabled
+        self.lock_config = lock_config
+        self.baseline_available_mb = monitor.monitor_command()["available_mb"]
         self.bin = bin_path
         self.session = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
         self.config = self._recommend()
@@ -38,6 +45,7 @@ class AdaptiveController:
 
     def _hardware_context(self) -> dict:
         hw = hardware.snapshot()
+        hw["cores"] = hw.get("core_count") or len(hw.get("online", []))
         freq = hw.get("freq_mean_mhz") or 0
         hw["freq_mhz"] = freq if isinstance(freq, (int, float)) else 0
         hw["thermal_status"] = thermal.read()["status"]
@@ -68,6 +76,14 @@ class AdaptiveController:
         return cfg
 
     def _can_restart(self) -> bool:
+        # The session budget slowly recovers when things stay calm.
+        if (self.last_restart_at is not None
+                and time.monotonic() - self.last_restart_at
+                >= self.restart_cooldown_s
+                and self.total_restarts > 0):
+            self.total_restarts = max(0, self.total_restarts - 1)
+            self.last_restart_at = time.monotonic()
+            self._event("info", "session restart budget recovered by 1")
         if self.restarts >= self.max_restarts:
             self._event("error", "per-request restart limit reached")
             return False
@@ -83,6 +99,7 @@ class AdaptiveController:
             return False
         self.restarts += 1
         self.total_restarts += 1
+        self.last_restart_at = time.monotonic()
         self._event("warn",
                     f"{reason}: restart {self.restarts}/{self.max_restarts} "
                     f"(session {self.total_restarts}/{self.max_session_restarts})",
@@ -104,6 +121,11 @@ class AdaptiveController:
                         f"blocked unsafe config: predicted "
                         f"{assessment['prediction']['conservative_mb']} MB "
                         f"> budget {assessment['budget_mb']} MB", self.config)
+            if self.lock_config:
+                self._event("error",
+                            "config locked for controlled benchmark; "
+                            "refusing to substitute a cheaper config")
+                return False
             if self.restarts >= self.max_restarts or (
                     self.total_restarts >= self.max_session_restarts):
                 self._can_restart()  # journal the reason once

@@ -56,8 +56,10 @@ class RuntimeAutotuner:
                 results.append({**cand, "ok": False,
                                 "reason": "blocked by memory guard"})
                 continue
-            ctrl = UnifiedController(self.model, engine=self.engine,
-                                     max_restarts=1)
+            ctrl = UnifiedController(
+                self.model, engine=self.engine, max_restarts=1,
+                adapt_enabled=False, lock_config=True
+            )
             ctrl.config = cfg
             rows = []
             try:
@@ -80,7 +82,8 @@ class RuntimeAutotuner:
             q = statistics.median(
                 [r["quality"] for r in rows if r.get("quality") is not None])
             result = {
-                **cand, "ok": q >= 0.6, "tps": round(tps, 2),
+                **cand, "full_config": cfg,
+                "ok": q >= 0.6, "tps": round(tps, 2),
                 "rss_mb": round(rss, 1), "quality": q,
                 "predicted_mb": assessment["prediction"]["conservative_mb"],
                 "ctx": ctx,
@@ -97,7 +100,13 @@ class RuntimeAutotuner:
         top = max(r["tps"] for r in viable)
         near = [r for r in viable if r["tps"] >= 0.9 * top]
         best = min(near, key=lambda r: r["rss_mb"])
-        self.cpu.save_profile(self.model, self.engine, best, {
+        saved_cfg = dict(best.get("full_config") or cfg)
+        saved_cfg.update({
+            "threads": best["threads"], "threads_batch": best["threads"],
+            "batch": best["batch"], "ubatch": best["ubatch"],
+            "model": self.model, "ctx": ctx,
+        })
+        self.cpu.save_profile(self.model, self.engine, saved_cfg, {
             "tps": best["tps"], "rss_mb": best["rss_mb"],
             "quality": best["quality"], "ctx": ctx,
             "device": self.hw["device"], "trials": len(results),

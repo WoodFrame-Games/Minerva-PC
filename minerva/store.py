@@ -268,6 +268,18 @@ def save_plan(data: dict) -> int:
 
 def save_run(data: dict, quality: float | None = None,
              hardware: dict | None = None) -> int:
+    if hardware is None:
+        try:
+            from . import hardware as hwmod
+            snap = hwmod.snapshot()
+            freq = snap.get("freq_mean_mhz") or 0
+            hardware = {
+                "cores": snap.get("core_count") or 0,
+                "freq_mhz": freq if isinstance(freq, (int, float)) else 0,
+                "thermal_status": "normal",
+            }
+        except Exception:
+            hardware = {}
     init_db()
     with connect() as con:
         cur = con.execute(

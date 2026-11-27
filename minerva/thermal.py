@@ -73,6 +73,7 @@ class ThermalTracker:
 
     def observe(self, tps: float | None, *, cpu_pct: float = 0.0,
                 available_mb: float = 0.0, mem_budget_mb: float = 0.0,
+                baseline_available_mb: float = 0.0,
                 freq_mhz: float | None = None,
                 temp_c: float | None = None) -> dict:
         if tps and tps > 0:
@@ -99,21 +100,25 @@ class ThermalTracker:
         if len(self.temp_history) >= 2:
             temp_delta = self.temp_history[-1] - self.temp_history[0]
 
-        mem_pressure = (mem_budget_mb > 0
-                        and available_mb < mem_budget_mb * 0.85)
         classification = "stable"
         detail = {
             "tps_ratio": round(ratio, 3), "freq_ratio": round(freq_ratio, 3),
             "temp_delta_c": round(temp_delta, 2), "cpu_pct": round(cpu_pct, 1),
             "available_mb": round(available_mb, 1),
             "mem_budget_mb": round(mem_budget_mb, 1),
+            "baseline_available_mb": round(baseline_available_mb, 1),
             "tps": tps,
         }
-        if mem_pressure or (mem_budget_mb and available_mb < 300):
+        # Compare against the *session baseline*, never against a budget
+        # derived from the same instantaneous MemAvailable value.
+        if (baseline_available_mb and available_mb <
+                baseline_available_mb * 0.85) or available_mb < 300:
             classification = "memory_pressure"
         elif freq_ratio < 0.9 and temp_delta > 1.5:
             classification = "thermal_throttling"
-        elif ratio < 0.85 and cpu_pct > 70 and temp_delta < 1.5:
+        elif freq_ratio < 0.9 and ratio < 0.95:
+            classification = "thermal_throttling_inferred"
+        elif ratio < 0.85 and cpu_pct > 30:
             classification = "cpu_contention"
         elif ratio < 0.8 and temp_delta > 1.5:
             classification = "thermal_throttling_inferred"
