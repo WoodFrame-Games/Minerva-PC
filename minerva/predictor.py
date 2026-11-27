@@ -211,6 +211,19 @@ def evaluate() -> dict:
         if pairs:
             aggregate[name] = _metrics(pairs)
 
+    if not aggregate:
+        # Two tiny groups are not enough for a holdout comparison: every
+        # fold was skipped because its training set had <6 samples.
+        report = {
+            "samples": len(data), "groups": len(groups), "models": len(groups),
+            "features": FEATURE_NAMES, "aggregate": {}, "per_model": {},
+            "predictions": {n: {} for n in
+                            ("linear", "interaction", "knn", "constant")},
+            "best": "analytic",
+            "protocol": "insufficient data; analytic fallback used",
+        }
+        store.save_validation("predictor_eval", "analytic", "all", {}, report)
+        return report
     best = min(aggregate, key=lambda n: aggregate[n]["mae_mb"])
     def key_name(k) -> str:
         return "|".join(k) if isinstance(k, tuple) else str(k)
@@ -310,10 +323,16 @@ def analytic_peak(info: dict, cfg: dict,
     kv = cfg.get("kv_dtype", "f16")
     if kv == "auto":
         kv = "f16"
-    return planner.estimate_rss_mb(
+    base = planner.estimate_rss_mb(
         info, int(cfg.get("ctx", 2048) or 2048), kv,
         planner.COMPUTE_OVERHEAD_MB + ENGINE_OVERHEAD_MB.get(engine, 0.0),
     )
+    # With file-backed mmap llama.cpp keeps both the mapping and the weight
+    # buffer resident. VALIDATION.md: Q4_K_M ctx 1024 measured ~2059 MB with
+    # mmap vs ~1160 MB with -lm none. A 0.85x model-size surcharge keeps the
+    # data-free estimate conservative instead of undercounting ~800 MB.
+    mmap_surcharge = info["size_mb"] * 0.85 if cfg.get("mmap", True) else 0.0
+    return base + mmap_surcharge
 
 
 def predict_peak(info: dict, cfg: dict, available_mb: float = 0.0,

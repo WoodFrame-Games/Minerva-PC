@@ -14,9 +14,10 @@ from .controller import AdaptiveController
 class UnifiedController(AdaptiveController):
     def __init__(self, model: str, *, engine: str = "llama-server",
                  reserve_mb: int = 256, safety: float = 0.9,
-                 max_restarts: int = 2):
+                 max_restarts: int = 2, max_session_restarts: int | None = None):
         super().__init__(model, reserve_mb=reserve_mb, safety=safety,
-                         max_restarts=max_restarts)
+                         max_restarts=max_restarts,
+                         max_session_restarts=max_session_restarts)
         self.desc = model_catalog.describe(model)
         if not model_catalog.supports(self.desc, engine):
             raise ValueError(
@@ -71,6 +72,7 @@ class UnifiedController(AdaptiveController):
                     "prompt": prompt, "engine": self.engine_name}
 
         last_error = None
+        pending: dict | None = None
         for attempt in range(self.max_restarts + 1):
             try:
                 self._start()
@@ -104,18 +106,30 @@ class UnifiedController(AdaptiveController):
                                "engine": self.engine_name, "metrics": metrics,
                                "restarts": self.restarts,
                                "total_restarts": self.total_restarts})
-                self._restart_if_needed("post-request check")
-                return result
+                pending = result
+                break  # generation already succeeded; never re-send it
             except Exception as exc:
                 errors += 1
                 last_error = str(exc)
                 self._event("error", f"{self.engine_name} failed: {last_error}")
                 self._stop()
-                if attempt >= self.max_restarts:
+                if (attempt >= self.max_restarts
+                        or self.total_restarts >= self.max_session_restarts):
+                    self._can_restart()  # journal the active limit once
                     break
                 self.config = self._recommend(force_cheaper=True)
-                self._bump_restart("engine recovery")
+                if not self._bump_restart("engine recovery"):
+                    break
                 self._event("warn", "retrying with cheaper configuration")
+
+        if pending is not None:
+            # Post-request adaptation must never cause the request to run twice.
+            try:
+                self._restart_if_needed("post-request check")
+            except Exception as exc:
+                self._event("error",
+                            f"post-request restart check failed: {exc}")
+            return pending
 
         metrics = {
             "avail_before_mb": avail_before,

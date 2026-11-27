@@ -16,12 +16,16 @@ from . import budget, gguf, monitor, quality, server_runner, store
 class AdaptiveController:
     def __init__(self, model: str, *, reserve_mb: int = 256,
                  safety: float = 0.9, max_restarts: int = 2,
+                 max_session_restarts: int | None = None,
                  bin_path: str | None = None):
         self.model = model
         self.info = gguf.analyze(model)
         self.budget = budget.BudgetManager(self.info, reserve_mb=reserve_mb,
                                            safety=safety)
         self.max_restarts = max_restarts
+        self.max_session_restarts = (max_session_restarts
+                                     if max_session_restarts is not None
+                                     else max(2, max_restarts * 2))
         self.restarts = 0          # reset for every request
         self.total_restarts = 0    # cumulative journal counter
         self.bin = bin_path
@@ -54,12 +58,27 @@ class AdaptiveController:
                 cfg["threads_batch"] = cfg["threads"]
         return cfg
 
-    def _bump_restart(self, reason: str) -> None:
+    def _can_restart(self) -> bool:
+        if self.restarts >= self.max_restarts:
+            self._event("error", "per-request restart limit reached")
+            return False
+        if self.total_restarts >= self.max_session_restarts:
+            self._event("error",
+                        f"session restart limit reached "
+                        f"({self.total_restarts}/{self.max_session_restarts})")
+            return False
+        return True
+
+    def _bump_restart(self, reason: str) -> bool:
+        if not self._can_restart():
+            return False
         self.restarts += 1
         self.total_restarts += 1
         self._event("warn",
-                    f"{reason}: restart {self.restarts}/{self.max_restarts}",
+                    f"{reason}: restart {self.restarts}/{self.max_restarts} "
+                    f"(session {self.total_restarts}/{self.max_session_restarts})",
                     self.config)
+        return True
 
     def preflight(self) -> bool:
         """Check the initial config, then every cheaper fallback candidate."""
@@ -76,7 +95,9 @@ class AdaptiveController:
                         f"blocked unsafe config: predicted "
                         f"{assessment['prediction']['conservative_mb']} MB "
                         f"> budget {assessment['budget_mb']} MB", self.config)
-            if attempt >= self.max_restarts:
+            if self.restarts >= self.max_restarts or (
+                    self.total_restarts >= self.max_session_restarts):
+                self._can_restart()  # journal the reason once
                 break
             self.config = self._recommend(force_cheaper=True)
             self._bump_restart("preflight fallback")
@@ -108,8 +129,10 @@ class AdaptiveController:
                  or m.get("process_state") in ("D", "Z", "T"))
         if not risky:
             return False
-        if self.restarts >= self.max_restarts:
-            self._event("error", f"restart limit reached ({reason}); keeping current config")
+        if (self.restarts >= self.max_restarts
+                or self.total_restarts >= self.max_session_restarts):
+            self._can_restart()  # journal which limit was hit
+            self._event("error", f"restart skipped ({reason}); keeping current config")
             return False
         self._stop()
         self.config = self._recommend(force_cheaper=True)
@@ -138,10 +161,21 @@ class AdaptiveController:
             })
             return result
 
-        if self.server is None:
-            self._start()
+        try:
+            if self.server is None:
+                self._start()
+        except Exception as exc:
+            self._event("error", f"engine start failed: {exc}")
+            store.save_metrics3(self.session, self.model, self.config, {
+                "avail_before_mb": avail_before,
+                "avail_after_mb": monitor.monitor_command()["available_mb"],
+                "errors": 1, "restarts": self.restarts,
+            })
+            return {"ok": False, "answer": "", "error": str(exc),
+                    "prompt": prompt}
 
         last_error = None
+        pending: dict | None = None
         for attempt in range(self.max_restarts + 1):
             try:
                 r = self.server.chat(prompt, n_predict, stream=stream)
@@ -169,18 +203,30 @@ class AdaptiveController:
                 result.update({"ok": True, "prompt": prompt, "metrics": metrics,
                                "restarts": self.restarts,
                                "total_restarts": self.total_restarts})
-                self._restart_if_needed("post-request check")
-                return result
+                pending = result
+                break  # generation already succeeded; never re-send it
             except Exception as exc:  # network hiccup, server crash, etc.
                 errors += 1
                 last_error = str(exc)
                 self._event("error", f"request failed: {last_error}")
                 self._stop()
-                if attempt >= self.max_restarts:
+                if (attempt >= self.max_restarts
+                        or self.total_restarts >= self.max_session_restarts):
+                    self._can_restart()  # journal the active limit once
                     break
                 self.config = self._recommend(force_cheaper=True)
-                self._bump_restart("request retry")
+                if not self._bump_restart("request retry"):
+                    break
                 self._start()
+
+        if pending is not None:
+            # Post-request adaptation must never cause the request to run twice.
+            try:
+                self._restart_if_needed("post-request check")
+            except Exception as exc:
+                self._event("error",
+                            f"post-request restart check failed: {exc}")
+            return pending
 
         store.save_metrics3(self.session, self.model, self.config, {
             "avail_before_mb": avail_before,
