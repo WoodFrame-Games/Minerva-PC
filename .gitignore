@@ -14,3 +14,7 @@ select4.json
 
 # Local runtime state (keep the results DB)
 *.log
+
+# Temporary analysis dumps
+autotune5.json
+hw5.json
