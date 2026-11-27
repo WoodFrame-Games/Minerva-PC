@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MINERVA 2.0 — Validation</title>
+<style>
+body{font:15px/1.55 system-ui,sans-serif;margin:0 auto;max-width:960px;padding:16px;color:#eee;background:#111}
+a{color:#7ab7ff}
+pre{white-space:pre-wrap;word-wrap:break-word;background:#1b1b1b;padding:14px;border-radius:8px;border:1px solid #333}
+h1{font-size:20px}
+nav{margin-bottom:14px}
+button{background:#26384d;color:#fff;border:1px solid #47627f;padding:6px 12px;border-radius:6px;cursor:pointer}
+</style>
+</head>
+<body>
+<nav>
+<button onclick="load('VALIDATION.md')">VALIDATION.md</button>
+<button onclick="load('README.md')">README.md</button>
+<a href="VALIDATION.md">открыть.raw</a>
+</nav>
+<h1 id="title">MINERVA 2.0 — Validation</h1>
+<pre id="out">загрузка...</pre>
+<script>
+async function load(f){
+  document.getElementById('title').textContent=f;
+  try{
+    const r=await fetch(f,{cache:'no-store'});
+    document.getElementById('out').textContent=await r.text();
+  }catch(e){document.getElementById('out').textContent='Ошибка: '+e}
+}
+load('VALIDATION.md');
+</script>
+</body>
+</html>

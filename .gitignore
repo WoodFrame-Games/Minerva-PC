@@ -1,0 +1,16 @@
+# Third-party engine source and local build artifacts
+llama.cpp/
+cloudflared
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Temporary analysis dumps
+predict_eval.json
+predict_eval4.json
+select4.json
+*.tmp
+
+# Local runtime state (keep the results DB)
+*.log

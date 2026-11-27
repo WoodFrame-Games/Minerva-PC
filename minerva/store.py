@@ -1,0 +1,263 @@
+"""SQLite result store for MINERVA experiments."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+DB_PATH = Path.home() / "minerva" / "minerva.db"
+
+
+def connect() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def init_db() -> None:
+    with connect() as con:
+        con.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS probes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS plans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                model TEXT NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS metrics3 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                session TEXT NOT NULL,
+                model TEXT NOT NULL,
+                config TEXT NOT NULL,
+                peak_rss_mb REAL,
+                vmhwm_mb REAL,
+                vmpeak_mb REAL,
+                ttft_s REAL,
+                prefill_ms REAL,
+                decode_ms REAL,
+                tps REAL,
+                load_s REAL,
+                avail_before_mb REAL,
+                avail_after_mb REAL,
+                errors INTEGER DEFAULT 0,
+                restarts INTEGER DEFAULT 0,
+                quality REAL,
+                predicted_mb REAL,
+                actual_mb REAL
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                session TEXT NOT NULL,
+                level TEXT NOT NULL,
+                message TEXT NOT NULL,
+                config TEXT
+            );
+            CREATE TABLE IF NOT EXISTS validation (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                section TEXT NOT NULL,
+                label TEXT NOT NULL,
+                model TEXT NOT NULL,
+                config TEXT NOT NULL,
+                metrics TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS engines (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                name TEXT NOT NULL,
+                version TEXT,
+                detected INTEGER NOT NULL,
+                capabilities TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cross_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                engine TEXT NOT NULL,
+                model TEXT NOT NULL,
+                config TEXT NOT NULL,
+                metrics TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                label TEXT NOT NULL,
+                engine TEXT NOT NULL,
+                model TEXT NOT NULL,
+                quant TEXT,
+                config TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                answer TEXT,
+                prompt_tps REAL,
+                gen_tps REAL,
+                peak_rss_mb REAL,
+                peak_hwm_mb REAL,
+                min_available_mb REAL,
+                elapsed_s REAL,
+                returncode INTEGER,
+                ok INTEGER,
+                rlimit_as_mb INTEGER,
+                quality REAL
+            );
+            """
+        )
+        # Backward-compatible additive migrations (4.0).
+        with connect() as con:
+            for table in ("runs", "metrics3"):
+                cols = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+                if "engine" not in cols:
+                    con.execute(
+                        f"ALTER TABLE {table} ADD COLUMN engine TEXT "
+                        "DEFAULT 'llama-server'"
+                    )
+
+
+def save_engine(name: str, version: str, detected: bool,
+                capabilities: dict) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            "INSERT INTO engines(ts, name, version, detected, capabilities) "
+            "VALUES (?,?,?,?,?)",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             name, version, int(bool(detected)),
+             json.dumps(capabilities, ensure_ascii=False)),
+        )
+        return cur.lastrowid
+
+
+def save_cross_run(engine: str, model: str, config: dict,
+                   metrics: dict) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            "INSERT INTO cross_runs(ts, engine, model, config, metrics) "
+            "VALUES (?,?,?,?,?)",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             engine, model, json.dumps(config, ensure_ascii=False),
+             json.dumps(metrics, ensure_ascii=False)),
+        )
+        return cur.lastrowid
+
+
+def save_probe(data: dict) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            "INSERT INTO probes(ts, data) VALUES (?, ?)",
+            (data.get("timestamp", ""), json.dumps(data, ensure_ascii=False)),
+        )
+        return cur.lastrowid
+
+
+def save_plan(data: dict) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            "INSERT INTO plans(ts, model, data) VALUES (?, ?, ?)",
+            (data.get("timestamp", ""), data.get("model", ""),
+             json.dumps(data, ensure_ascii=False)),
+        )
+        return cur.lastrowid
+
+
+def save_run(data: dict, quality: float | None = None) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            """INSERT INTO runs
+               (ts, label, engine, model, quant, config, prompt, answer,
+                prompt_tps, gen_tps, peak_rss_mb, peak_hwm_mb, min_available_mb,
+                elapsed_s, returncode, ok, rlimit_as_mb, quality)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                data.get("timestamp", ""), data.get("label", ""),
+                data.get("engine", ""), data.get("model", ""),
+                data.get("quant", ""),
+                json.dumps(data.get("config", {}), ensure_ascii=False),
+                data.get("prompt", ""), data.get("answer", ""),
+                data.get("prompt_tps"), data.get("gen_tps"),
+                data.get("peak_rss_mb"), data.get("peak_hwm_mb"),
+                data.get("min_available_mb"), data.get("elapsed_s"),
+                data.get("returncode"), int(bool(data.get("ok"))),
+                data.get("rlimit_as_mb"), quality,
+            ),
+        )
+        return cur.lastrowid
+
+
+def save_metrics3(session: str, model: str, config: dict, metrics: dict,
+                  engine: str = "llama-server") -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            """INSERT INTO metrics3
+               (ts, session, model, config, peak_rss_mb, vmhwm_mb, vmpeak_mb,
+                ttft_s, prefill_ms, decode_ms, tps, load_s, avail_before_mb,
+                avail_after_mb, errors, restarts, quality, predicted_mb, actual_mb,
+                 engine)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             session, model, json.dumps(config, ensure_ascii=False),
+             metrics.get("peak_rss_mb"), metrics.get("vmhwm_mb"),
+             metrics.get("vmpeak_mb"), metrics.get("ttft_s"),
+             metrics.get("prefill_ms"), metrics.get("decode_ms"),
+             metrics.get("tps"), metrics.get("load_s"),
+             metrics.get("avail_before_mb"), metrics.get("avail_after_mb"),
+             int(bool(metrics.get("errors"))), int(metrics.get("restarts") or 0),
+             metrics.get("quality"), metrics.get("predicted_mb"),
+             metrics.get("actual_mb"), engine),
+        )
+        return cur.lastrowid
+
+
+def save_event(session: str, level: str, message: str,
+               config: dict | None = None) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            "INSERT INTO events(ts, session, level, message, config) "
+            "VALUES (?,?,?,?,?)",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             session, level, message,
+             json.dumps(config or {}, ensure_ascii=False)),
+        )
+        return cur.lastrowid
+
+
+def save_validation(section: str, label: str, model: str, config: dict,
+                    metrics: dict) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            """INSERT INTO validation(ts, section, label, model, config, metrics)
+               VALUES (?,?,?,?,?,?)""",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             section, label, model,
+             json.dumps(config, ensure_ascii=False),
+             json.dumps(metrics, ensure_ascii=False)),
+        )
+        return cur.lastrowid
+
+
+def query(sql: str, params: tuple = ()) -> list[dict]:
+    init_db()
+    with connect() as con:
+        return [dict(row) for row in con.execute(sql, params).fetchall()]
+
+
+def latest_summary(limit: int = 30) -> list[dict]:
+    return query(
+        """SELECT id, ts, label, engine, quant, prompt_tps, gen_tps,
+                  peak_rss_mb, elapsed_s, ok, quality
+           FROM runs ORDER BY id DESC LIMIT ?""",
+        (limit,),
+    )

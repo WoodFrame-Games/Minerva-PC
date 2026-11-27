@@ -1,0 +1,173 @@
+# MINERVA
+
+Low-RAM LLM runtime helper for **Android / Termux (ARM64, no root)**.
+
+Goal: run the same GGUF model with **less RAM** than stock llama.cpp,
+without losing material quality or speed. Swap is never counted as RAM.
+No cgroups, no root, no CUDA/NVIDIA assumptions.
+
+## Device profile (Stage 1)
+
+- POCO X6 Pro (24095PCADG), Android 14 / SDK 34, Termux, no root
+- ARM64, 5-8 CPUs online depending on hotplug; features: `asimdhp`, `asimddp`,
+  `aes`, `pmull`, `sha2`, `crc32`, `lrcpc` (no SVE)
+- RAM ~7.3 GB total, `MemAvailable` 2.1-3.5 GB during tests, swap 6 GB
+  (excluded from the budget)
+- clang 21.1.8, cmake 4.5.1, Python 3.14.10, Git 2.56.1
+- llama.cpp built locally with `-march=armv8.2-a+fp16+dotprod`
+  (`Clang 21.1.8 for Android aarch64`, version 1.1.0-dev)
+- Local launcher uses `_exit()` to avoid a bionic static-destructor segfault
+  on exit (patch lives in `build_llama.sh`, not upstream)
+
+## Modules
+
+| Module | Role |
+|--------|------|
+| `minerva/probe.py` | Device profiler: RAM (`MemAvailable`), ARM features, tools, disk, RLIMITs |
+| `minerva/gguf.py` | GGUF header/KV/tensor analyzer; exact parameter count, `llama_ftype`, KV geometry |
+| `minerva/planner.py` | Memory optimizer + adaptive params: context cap, KV mode (`auto`/`f16`/`q8_0`), flash attention, `-lm none`, threads, batches |
+| `minerva/runner.py` | Runs `llama-cli`; samples real `VmRSS`/`VmHWM`/`VmPeak`; parses throughput; optional `RLIMIT_AS` cap |
+| `minerva/store.py` | SQLite results (`probes`, `plans`, `runs`) |
+| `minerva/quality.py` | Keyword probe per prompt, detects substantial quality loss |
+| `minerva/experiments.py` | Stage 4: engine comparison, quantization, auto-tune, memory-pressure test |
+| `minerva/cli.py` | CLI |
+
+## Install / build
+
+```bash
+bash ~/minerva/build_llama.sh      # clang + cmake, ARM64 fp16/dotprod
+chmod +x ~/minerva/bin/minerva
+~/minerva/bin/minerva --version
+```
+
+The locally built binary in `~/minerva/llama.cpp/build/bin/llama-cli` is
+preferred over the Termux `llama-cpp` package.
+
+## Usage
+
+```bash
+M=~/minerva/bin/minerva
+MODEL=~/models/qwen2.5-1.5b-instruct-Q4_K_M.gguf
+
+$M probe
+$M analyze $MODEL
+$M plan $MODEL --ctx 2048 --kv auto
+$M run $MODEL -p "Explain why the sky is blue" --ctx 2048
+
+# Stage 4
+$M bench engines $MODEL --ctx 2048 --threads 4 --prompts 6
+$M bench quants ~/models/qwen2.5-1.5b-instruct-q2_k.gguf \
+                ~/models/qwen2.5-1.5b-instruct-Q4_K_M.gguf \
+                ~/models/qwen2.5-1.5b-instruct-q5_k_m.gguf \
+                ~/models/qwen2.5-1.5b-instruct-q8_0.gguf
+$M bench tune $MODEL
+$M bench pressure $MODEL
+$M report
+```
+
+## How RAM is saved
+
+1. **`-lm none`** — avoids keeping both a file mapping and a weight buffer.
+   On Qwen2.5-1.5B this alone cut RSS by ~850 MB (2065 -> 1190 MB).
+2. **Context cap from real `MemAvailable`** — no swap, no cgroups.
+   Baseline default context is 32768; MINERVA uses 2048.
+3. **Quality-first KV policy (`auto`)** — keep `f16` KV if it fits; only fall
+   back to `q8_0` when the requested context cannot fit. Testing showed
+   `q8_0` KV changed one answer ("H2O" -> "universal solvent"), so it is
+   no longer the default.
+4. **Flash attention** (`-fa on`) and tuned `-b`/`-ub`.
+5. **Adaptive thread count** from the CPU probe; auto-tuner can search
+   `KV x FA x threads` and save the winning plan.
+
+## Results (Qwen2.5-1.5B-Instruct Q4_K_M, 6 prompts, seed 42, temp 0)
+
+| Engine | median RSS | median gen t/s | quality |
+|--------|-----------:|---------------:|--------:|
+| Stock llama.cpp (ctx 32768, f16 KV, mmap) | 2680.1 MB | 7.25 | 1.00 |
+| MINERVA (ctx 2048, f16 KV, `-lm none`, FA) | **1189.2 MB** | **8.15** | **1.00** |
+
+- **RAM: -1490.9 MB (-55.6%)**
+- **Speed: +0.90 t/s (+12.4%)**
+- **Quality: unchanged (6/6)**
+
+Quantization comparison under the MINERVA policy (4 prompts):
+
+| Quant | model file | median RSS | median t/s | quality |
+|-------|-----------:|-----------:|-----------:|--------:|
+| Q2_K | 718 MB | 812.7 MB | 7.05 | 1.00 |
+| Q4_K_M | 1066 MB | 1158.2 MB | 5.85 | 1.00 |
+| Q5_K_M | 1226 MB | 1320.6 MB | 6.55 | 1.00 |
+| Q8_0 | 1807 MB | 1899.8 MB | 3.70 | 1.00 |
+
+Auto-tune best on this device: `f16`, FA off, 2 threads, ctx 1024
+(10.4 t/s, ~2060 MB before applying `-lm none`).
+
+Memory-pressure test via child-only `RLIMIT_AS`: calibrated cap 4636 MB
+(MINERVA VmPeak 4436 MB, baseline VmPeak 8541 MB). Baseline failed to
+start; MINERVA answered correctly.
+
+## MINERVA 2.0 validation
+
+Full protocol and results (same-context comparison, 200 quality tests x 5
+repeats, TTFT/prefill/decode, cold vs warm, 5 GGUF models, 120 s soak,
+peak-RAM predictor, safe-context detection and mode selection):
+see `VALIDATION.md`.
+
+```bash
+~/minerva/bin/minerva validate samectx --ctx 2048 --repeats 5
+~/minerva/bin/minerva validate models --ctx 1024 --repeats 5 --prompts 3
+~/minerva/bin/minerva validate quality --model ~/models/SmolLM2-135M-Instruct-Q4_K_M.gguf --n 200
+~/minerva/bin/minerva validate timings --model ~/models/qwen2.5-1.5b-instruct-Q4_K_M.gguf --repeats 5
+~/minerva/bin/minerva validate soak --duration 120
+~/minerva/bin/minerva validate predict
+~/minerva/bin/minerva validate safe-ctx
+~/minerva/bin/minerva validate select
+~/minerva/bin/minerva validate report
+```
+
+## MINERVA 3.0 — adaptive inference
+
+Dynamic resource monitoring, RAM budget recalculation, bounded-restart OOM
+guard, leakage-free peak-RAM predictor, unfamiliar-model checks and a long-run
+stability suite. See `VALIDATION3.md`.
+
+```bash
+M=~/minerva/bin/minerva
+$M v3 monitor
+$M v3 budget --model ~/models/qwen2.5-1.5b-instruct-Q4_K_M.gguf
+$M v3 preflight
+$M v3 run --model ~/models/qwen2.5-1.5b-instruct-Q4_K_M.gguf -p "What is 2+2?"
+$M v3 predict-eval
+$M v3 unfamiliar --prompts 2 --repeats 1
+$M v3 compare --model ~/models/qwen2.5-1.5b-instruct-Q4_K_M.gguf --ctx 2048 --prompts 3 --repeats 5
+$M v3 stress --model ~/models/SmolLM2-135M-Instruct-Q4_K_M.gguf --duration 600
+$M v3 report
+```
+
+New modules: `monitor.py`, `predictor.py`, `budget.py`, `controller.py`,
+`validation3.py`. New SQLite tables: `metrics3`, `events`.
+
+## MINERVA 4.0 — engine independence
+
+Unified `EngineAdapter` API, engine registry with auto-detection, universal
+GGUF compatibility checks, cross-engine predictor, engine-aware budget and
+engine selection, cross-engine benchmark and an engine-independent controller.
+See `VALIDATION4.md`.
+
+```bash
+M=~/minerva/bin/minerva
+$M v4 engines
+$M v4 model --model ~/models/qwen2.5-1.5b-instruct-Q4_K_M.gguf
+$M v4 run --model ~/models/SmolLM2-135M-Instruct-Q4_K_M.gguf --engine llama-server -p "What is 2+2?"
+$M v4 run --model ~/models/SmolLM2-135M-Instruct-Q4_K_M.gguf --engine llama-cli -p "What is 2+2?"
+$M v4 bench --model ~/models/qwen2.5-1.5b-instruct-Q4_K_M.gguf --ctx 1024
+$M v4 select --model ~/models/qwen2.5-1.5b-instruct-Q4_K_M.gguf
+$M v4 predict-eval
+$M v4 report
+```
+
+New modules: `engines/` (base, registry, llama-server, llama-cli, ollama),
+`model_catalog.py`, `selector.py`, `unified_controller.py`, `bench4.py`.
+
+All raw results are in `~/minerva/minerva.db` (`probes`, `plans`, `runs`,
+`validation`, `metrics3`, `events`, `engines`, `cross_runs`).

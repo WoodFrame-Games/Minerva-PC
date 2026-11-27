@@ -1,0 +1,313 @@
+"""MINERVA command line interface."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from . import __version__, experiments, gguf, planner, probe as device, runner, store
+
+DEFAULT_MODEL = str(Path.home() / "models" / "qwen2.5-1.5b-instruct-Q4_K_M.gguf")
+
+
+def _dump(data: dict) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="minerva",
+        description="MINERVA: low-RAM LLM runtime helper for Android/Termux",
+    )
+    p.add_argument("--version", action="version", version=f"MINERVA {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("probe", help="profile device (RAM, CPU, tools, disk)")
+
+    a = sub.add_parser("analyze", help="read GGUF metadata + KV cost")
+    a.add_argument("model", nargs="?", default=DEFAULT_MODEL)
+
+    pl = sub.add_parser("plan", help="build an adaptive memory plan")
+    pl.add_argument("model", nargs="?", default=DEFAULT_MODEL)
+    pl.add_argument("--ctx", type=int, default=None)
+    pl.add_argument("--kv", choices=planner.KV_CHOICES, default="auto")
+    pl.add_argument("--threads", type=int, default=None)
+    pl.add_argument("--safety", type=float, default=planner.DEFAULT_SAFETY)
+    pl.add_argument("--reserve", type=int, default=planner.DEFAULT_RESERVE_MB)
+    pl.add_argument("--no-fa", action="store_true")
+    pl.add_argument("--save", action="store_true")
+
+    r = sub.add_parser("run", help="generate once with an auto plan")
+    r.add_argument("model", nargs="?", default=DEFAULT_MODEL)
+    r.add_argument("-p", "--prompt", required=True)
+    r.add_argument("--ctx", type=int, default=2048)
+    r.add_argument("--kv", choices=planner.KV_CHOICES, default="auto")
+    r.add_argument("--threads", type=int, default=None)
+    r.add_argument("--n", type=int, default=96)
+    r.add_argument("--no-fa", action="store_true")
+    r.add_argument("--bin", default=None)
+
+    b = sub.add_parser("bench", help="Stage 4 experiments")
+    b.add_argument("mode", choices=["engines", "quants", "tune", "pressure"])
+    b.add_argument("models", nargs="*")
+    b.add_argument("--ctx", type=int, default=2048)
+    b.add_argument("--kv", choices=planner.KV_CHOICES, default="auto")
+    b.add_argument("--threads", type=int, default=None)
+    b.add_argument("--prompts", type=int, default=4)
+    b.add_argument("--n", type=int, default=48)
+    b.add_argument("--bin", default=None)
+    b.add_argument("--seed", type=int, default=42)
+    b.add_argument("--cap", type=int, default=None,
+                   help="RLIMIT_AS cap in MB for pressure test")
+
+    rp = sub.add_parser("report", help="show stored run results")
+    rp.add_argument("--limit", type=int, default=30)
+
+    v = sub.add_parser("validate", help="MINERVA 2.0 validation suite")
+    v.add_argument("mode", choices=["samectx", "models", "quality",
+                                    "timings", "soak", "predict",
+                                    "safe-ctx", "select", "report"])
+    v.add_argument("--model", default=DEFAULT_MODEL)
+    v.add_argument("--models", nargs="*")
+    v.add_argument("--ctx", type=int, default=1024)
+    v.add_argument("--repeats", type=int, default=5)
+    v.add_argument("--prompts", type=int, default=4)
+    v.add_argument("--n", type=int, default=200)
+    v.add_argument("--duration", type=int, default=120)
+    v.add_argument("--limit", type=int, default=50)
+    v3 = sub.add_parser("v3", help="MINERVA 3.0 adaptive inference")
+    v3.add_argument("mode", choices=["monitor", "budget", "preflight",
+                                     "run", "predict-eval", "unfamiliar",
+                                     "stress", "compare", "report"])
+    v3.add_argument("--model", default=DEFAULT_MODEL)
+    v3.add_argument("--models", nargs="*")
+    v3.add_argument("-p", "--prompt", default="What is 2+2? Answer briefly.")
+    v3.add_argument("--n", type=int, default=20)
+    v3.add_argument("--ctx", type=int, default=2048)
+    v3.add_argument("--prompts", type=int, default=4)
+    v3.add_argument("--repeats", type=int, default=3)
+    v3.add_argument("--duration", type=int, default=1800)
+    v3.add_argument("--limit", type=int, default=40)
+
+    v4 = sub.add_parser("v4", help="MINERVA 4.0 engine-independent layer")
+    v4.add_argument("mode", choices=["engines", "model", "budget", "select",
+                                     "run", "bench", "predict-eval", "report"])
+    v4.add_argument("--model", default=DEFAULT_MODEL)
+    v4.add_argument("--engine", default="llama-server")
+    v4.add_argument("-p", "--prompt", default="What is 2+2? Answer briefly.")
+    v4.add_argument("--ctx", type=int, default=1024)
+    v4.add_argument("--prompts", type=int, default=4)
+    v4.add_argument("--repeats", type=int, default=3)
+    v4.add_argument("--n", type=int, default=20)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    store.init_db()
+    cmd = args.cmd
+
+    if cmd == "probe":
+        data = device.probe()
+        store.save_probe(data)
+        _dump(data)
+        return 0
+
+    if cmd == "analyze":
+        info = gguf.analyze(args.model)
+        info["kv_table"] = planner.kv_cache_table(info)
+        _dump(info)
+        return 0
+
+    if cmd == "plan":
+        info = gguf.analyze(args.model)
+        data = device.probe()
+        cfg = planner.make_plan(
+            info, data["memory"], data["cpu"], ctx_request=args.ctx,
+            kv_dtype=args.kv, threads=args.threads,
+            flash_attn=not args.no_fa, safety=args.safety,
+            reserve_mb=args.reserve,
+        )
+        cfg["timestamp"] = data["timestamp"]
+        cfg["kv_table"] = planner.kv_cache_table(info)
+        if args.save:
+            store.save_plan(cfg)
+        _dump(cfg)
+        return 0
+
+    if cmd == "run":
+        info = gguf.analyze(args.model)
+        data = device.probe()
+        cfg = planner.make_plan(
+            info, data["memory"], data["cpu"], ctx_request=args.ctx,
+            kv_dtype=args.kv, threads=args.threads,
+            flash_attn=not args.no_fa,
+        )
+        print(f"[MINERVA] ctx={cfg['ctx']} kv={cfg['kv_dtype']} "
+              f"t={cfg['threads']} est_rss={cfg['estimated_rss_mb']} MB",
+              file=sys.stderr)
+        bin_path = args.bin or device.llama_bin()
+        result = runner.run(cfg, args.prompt, bin_path=bin_path, n_predict=args.n)
+        if not result["ok"] and cfg["kv_dtype"] != "f16":
+            print("[MINERVA] q8_0 KV failed, retrying with f16", file=sys.stderr)
+            cfg = planner.make_plan(
+                info, data["memory"], data["cpu"], ctx_request=args.ctx,
+                kv_dtype="f16", threads=args.threads,
+                flash_attn=not args.no_fa,
+            )
+            result = runner.run(cfg, args.prompt, bin_path=bin_path,
+                                n_predict=args.n)
+        print(result["answer"])
+        print(f"[metrics] gen={result['gen_tps']} t/s "
+              f"peak_rss={result['peak_rss_mb']} MB "
+              f"elapsed={result['elapsed_s']} s", file=sys.stderr)
+        if result["ok"]:
+            store.save_run(result)
+        return 0 if result["ok"] else 1
+
+    if cmd == "bench":
+        mode = args.mode
+        models = args.models or [DEFAULT_MODEL]
+        bin_path = args.bin or device.llama_bin()
+        if mode == "engines":
+            experiments.compare_engines(
+                models[0], ctx=args.ctx, kv=args.kv, threads=args.threads,
+                prompts=args.prompts, n_predict=args.n, seed=args.seed,
+                bin_path=bin_path)
+        elif mode == "quants":
+            experiments.compare_quants(
+                models, ctx=args.ctx, prompts=args.prompts,
+                n_predict=args.n, bin_path=bin_path)
+        elif mode == "tune":
+            experiments.auto_tune(models[0], ctx=args.ctx,
+                                  n_predict=args.n, bin_path=bin_path)
+        elif mode == "pressure":
+            experiments.pressure_test(
+                models[0], ctx=args.ctx, n_predict=args.n, bin_path=bin_path,
+                cap_mb=args.cap)
+        return 0
+
+    if cmd == "report":
+        experiments.report(args.limit)
+        return 0
+
+    if cmd == "validate":
+        from . import validation
+        mode = args.mode
+        if mode == "samectx":
+            validation.same_context(args.model, ctx=args.ctx,
+                                    repeats=args.repeats, prompts=args.prompts)
+        elif mode == "models":
+            validation.models_sweep(args.models, ctx=args.ctx,
+                                    repeats=args.repeats, prompts=args.prompts)
+        elif mode == "quality":
+            validation.quality_sweep(args.model, n=args.n,
+                                     repeats=args.repeats, ctx=args.ctx)
+        elif mode == "timings":
+            validation.timings_detail(args.model, repeats=args.repeats,
+                                      ctx=args.ctx)
+        elif mode == "soak":
+            validation.soak(args.model, duration_s=args.duration, ctx=args.ctx)
+        elif mode == "predict":
+            validation.fit_peak_model()
+        elif mode == "safe-ctx":
+            validation.safe_context(args.model)
+        elif mode == "select":
+            validation.select_mode(args.model)
+        elif mode == "report":
+            validation.report(args.limit)
+        return 0
+
+    if cmd == "v3":
+        from . import budget as bmod, monitor as mmod, predictor, validation3
+        mode = args.mode
+        if mode == "monitor":
+            _dump(mmod.monitor_command())
+        elif mode == "budget":
+            info = gguf.analyze(args.model)
+            bm = bmod.BudgetManager(info)
+            assessment = bm.assess({
+                "model": args.model, "ctx": args.ctx, "kv_dtype": "auto",
+                "flash_attn": True, "mmap": False, "threads": 4,
+                "batch": 512, "ubatch": 128,
+            })
+            rec = bm.recommend()
+            safe = bm.safe_context({
+                "model": args.model, "kv_dtype": "f16", "flash_attn": True,
+                "mmap": False, "threads": 4, "batch": 512, "ubatch": 128,
+            })
+            _dump({"assessment": assessment, "recommendation": rec,
+                   "safe_context": safe})
+        elif mode == "preflight":
+            from .controller import AdaptiveController
+            ctrl = AdaptiveController(args.model)
+            allowed = ctrl.preflight()
+            print(f"preflight={allowed} config={json.dumps(ctrl.config)}")
+            ctrl.close()
+        elif mode == "run":
+            from . import controller
+            ctrl = controller.AdaptiveController(args.model)
+            result = ctrl.generate(args.prompt, n_predict=args.n)
+            print(result.get("content") or result.get("answer") or result.get("error"))
+            if result.get("ok"):
+                print(f"[metrics] {json.dumps(result['metrics'])}", file=sys.stderr)
+            ctrl.close()
+            return 0 if result.get("ok") else 1
+        elif mode == "predict-eval":
+            _dump(predictor.evaluate())
+        elif mode == "unfamiliar":
+            validation3.unfamiliar(args.models or None,
+                                   prompts=args.prompts, repeats=args.repeats)
+        elif mode == "stress":
+            validation3.stress(args.model, duration_s=args.duration)
+        elif mode == "compare":
+            validation3.compare_tuned(args.model, ctx=args.ctx,
+                                      prompts=args.prompts, repeats=args.repeats)
+        elif mode == "report":
+            validation3.report(args.limit)
+        return 0
+
+    if cmd == "v4":
+        from . import bench4, engines, model_catalog, predictor, selector
+        from .unified_controller import UnifiedController
+        mode = args.mode
+        if mode == "engines":
+            _dump({n: a.describe() for n, a in engines.discover().items()})
+        elif mode == "model":
+            _dump(model_catalog.describe(args.model))
+        elif mode == "budget":
+            from . import budget as bmod, gguf
+            info = gguf.analyze(args.model)
+            bm = bmod.BudgetManager(info, engine=args.engine)
+            cfg = {"model": args.model, "ctx": args.ctx, "kv_dtype": "f16",
+                   "flash_attn": True, "mmap": False, "threads": 4,
+                   "batch": 512, "ubatch": 128}
+            _dump({"engine": args.engine, "assessment": bm.assess(cfg),
+                   "recommendation": bm.recommend()})
+        elif mode == "select":
+            _dump(selector.select(args.model))
+        elif mode == "run":
+            ctrl = UnifiedController(args.model, engine=args.engine)
+            r = ctrl.generate(args.prompt, n_predict=args.n)
+            print(r.get("content") or r.get("answer") or r.get("error"))
+            if r.get("ok"):
+                print(f"[engine={r['engine']}] {json.dumps(r['metrics'])}",
+                      file=sys.stderr)
+            ctrl.close()
+            return 0 if r.get("ok") else 1
+        elif mode == "bench":
+            bench4.cross_benchmark(args.model, ctx=args.ctx,
+                                   prompts=args.prompts, repeats=args.repeats)
+        elif mode == "predict-eval":
+            _dump(predictor.evaluate())
+        elif mode == "report":
+            bench4.report()
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

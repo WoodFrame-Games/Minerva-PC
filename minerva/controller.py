@@ -1,0 +1,187 @@
+"""Stages 3-4: adaptive inference controller with OOM guard.
+
+Decisions are applied only between requests, via a safe server restart.
+llama.cpp parameters that cannot change in a live process are never mutated
+in place. Restart count is capped, so a failing configuration cannot loop.
+"""
+from __future__ import annotations
+
+import time
+import uuid
+from datetime import datetime, timezone
+
+from . import budget, gguf, monitor, quality, server_runner, store
+
+
+class AdaptiveController:
+    def __init__(self, model: str, *, reserve_mb: int = 256,
+                 safety: float = 0.9, max_restarts: int = 2,
+                 bin_path: str | None = None):
+        self.model = model
+        self.info = gguf.analyze(model)
+        self.budget = budget.BudgetManager(self.info, reserve_mb=reserve_mb,
+                                           safety=safety)
+        self.max_restarts = max_restarts
+        self.restarts = 0
+        self.bin = bin_path
+        self.session = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        self.config = self._recommend()
+        self.server: server_runner.Server | None = None
+        self.monitor: monitor.ResourceMonitor | None = None
+        self.events: list[dict] = []
+        self._event("info", "session started", self.config)
+
+    def _event(self, level: str, message: str, cfg: dict | None = None) -> None:
+        rec = {"level": level, "message": message, "config": cfg or self.config,
+               "ts": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        self.events.append(rec)
+        store.save_event(self.session, level, message, cfg or self.config)
+        if level in ("warn", "error"):
+            print(f"[MINERVA/{level}] {message}")
+
+    def _recommend(self, force_cheaper: bool = False) -> dict:
+        decision = self.budget.recommend()
+        cfg = dict(decision["config"])
+        cfg["seed"] = 42
+        if force_cheaper:
+            cfg["ctx"] = max(256, int(cfg.get("ctx", 1024)) // 2)
+            cfg["kv_dtype"] = "q8_0" if cfg.get("kv_dtype") == "f16" else cfg.get("kv_dtype")
+            cfg["batch"] = min(cfg.get("batch", 512), 128)
+            cfg["ubatch"] = min(cfg.get("ubatch", 128), 32)
+            if cfg.get("threads", 2) > 2:
+                cfg["threads"] -= 1
+                cfg["threads_batch"] = cfg["threads"]
+        return cfg
+
+    def preflight(self) -> bool:
+        self.budget.refresh()
+        assessment = self.budget.assess(self.config)
+        if assessment["level"] == "danger":
+            self._event("error",
+                        f"blocked unsafe config: predicted {assessment['prediction']['conservative_mb']} MB "
+                        f"> budget {assessment['budget_mb']} MB", self.config)
+            if self.restarts < self.max_restarts:
+                self.config = self._recommend(force_cheaper=True)
+                self.restarts += 1
+                self._event("warn", f"retry {self.restarts}/{self.max_restarts} with cheaper config",
+                            self.config)
+                return self.preflight() if self.restarts < self.max_restarts else False
+            return False
+        if assessment["level"] == "warn":
+            self._event("warn",
+                        f"risk ratio {assessment['risk_ratio']}; considering context reduction",
+                        self.config)
+        return True
+
+    def _start(self) -> None:
+        self.server = server_runner.Server(self.config, self.bin)
+        self.server.start()
+        self.monitor = monitor.ResourceMonitor(
+            self.server.proc.pid, interval=0.1, history=True
+        ).start()
+        self._event("info", "server started", self.config)
+
+    def _stop(self) -> None:
+        if self.monitor:
+            self.monitor.stop()
+            self.monitor = None
+        if self.server:
+            self.server.stop()
+            self.server = None
+
+    def _restart_if_needed(self, reason: str) -> bool:
+        self.budget.refresh()
+        assessment = self.budget.assess(self.config)
+        m = self.monitor.summary() if self.monitor else {}
+        avail_drop = (self.budget.snapshot["available_mb"]
+                      - m.get("min_available_mb", self.budget.snapshot["available_mb"]))
+        risky = (assessment["level"] == "danger" or avail_drop > 350
+                 or m.get("process_state") in ("D", "Z", "T"))
+        if not risky:
+            return False
+        if self.restarts >= self.max_restarts:
+            self._event("error", f"restart limit reached ({reason}); keeping current config")
+            return False
+        self._event("warn", f"restarting safely: {reason}, drop={avail_drop:.0f} MB")
+        self._stop()
+        self.config = self._recommend(force_cheaper=True)
+        if self.budget.snapshot["cpu_load_pct"] > 85 and self.config.get("threads", 2) > 2:
+            self.config["threads"] -= 1
+            self.config["threads_batch"] = self.config["threads"]
+        self.restarts += 1
+        self._start()
+        return True
+
+    def generate(self, prompt: str, n_predict: int = 32,
+                 stream: bool = True) -> dict:
+        """One request with guard, monitoring, journaling and bounded retries."""
+        started = time.monotonic()
+        avail_before = monitor.monitor_command()["available_mb"]
+        errors = 0
+        if not self.preflight():
+            result = {"ok": False, "answer": "", "error": "unsafe configuration",
+                      "prompt": prompt}
+            store.save_metrics3(self.session, self.model, self.config, {
+                "avail_before_mb": avail_before,
+                "avail_after_mb": monitor.monitor_command()["available_mb"],
+                "errors": 1, "restarts": self.restarts,
+                "predicted_mb": self.budget.assess(self.config)["prediction"]["conservative_mb"],
+            })
+            return result
+
+        if self.server is None:
+            self._start()
+
+        last_error = None
+        for attempt in range(self.max_restarts + 1):
+            try:
+                r = self.server.chat(prompt, n_predict, stream=stream)
+                m = self.monitor.summary() if self.monitor else {}
+                pred = self.budget.predict(self.config)["conservative_mb"]
+                metrics = {
+                    "peak_rss_mb": m.get("peak_rss_mb"),
+                    "vmhwm_mb": m.get("vmhwm_mb"),
+                    "vmpeak_mb": m.get("vmpeak_mb"),
+                    "ttft_s": r.get("ttft_s"),
+                    "prefill_ms": r.get("prompt_ms"),
+                    "decode_ms": r.get("predicted_ms"),
+                    "tps": (r.get("predicted_n") or 0) / max(
+                        0.001, (r.get("predicted_ms") or 1) / 1000),
+                    "load_s": self.server.load_s,
+                    "avail_before_mb": avail_before,
+                    "avail_after_mb": monitor.monitor_command()["available_mb"],
+                    "errors": errors, "restarts": self.restarts,
+                    "quality": quality.score_pair(prompt, r.get("content", "")),
+                    "predicted_mb": pred,
+                    "actual_mb": m.get("peak_rss_mb"),
+                }
+                store.save_metrics3(self.session, self.model, self.config, metrics)
+                result = dict(r)
+                result.update({"ok": True, "prompt": prompt, "metrics": metrics})
+                self._restart_if_needed("post-request check")
+                return result
+            except Exception as exc:  # network hiccup, server crash, etc.
+                errors += 1
+                last_error = str(exc)
+                self._event("error", f"request failed: {last_error}")
+                self._stop()
+                if attempt >= self.max_restarts:
+                    break
+                self.config = self._recommend(force_cheaper=True)
+                self.restarts += 1
+                self._event("warn", f"retry {self.restarts}/{self.max_restarts}")
+                self._start()
+
+        store.save_metrics3(self.session, self.model, self.config, {
+            "avail_before_mb": avail_before,
+            "avail_after_mb": monitor.monitor_command()["available_mb"],
+            "errors": errors, "restarts": self.restarts,
+            "predicted_mb": self.budget.predict(self.config)["conservative_mb"],
+        })
+        return {"ok": False, "answer": "", "error": last_error,
+                "prompt": prompt, "restarts": self.restarts}
+
+    def close(self) -> None:
+        self._stop()
+        self._event("info", "session closed",
+                    {"restarts": self.restarts, "model": self.model})

@@ -1,0 +1,175 @@
+"""Memory optimizer + adaptive parameter chooser.
+
+Core idea: keep the model mmap'd (only touched pages become RSS), quantize
+the KV cache to q8_0, cap the context to what the *available RAM* can really
+hold (swap is never counted), and pick thread/batch sizes from the CPU probe.
+"""
+from __future__ import annotations
+
+from . import gguf
+
+COMPUTE_OVERHEAD_MB = 192   # measured safety margin for graphs / buffers
+MIN_CONTEXT = 128
+DEFAULT_RESERVE_MB = 256
+DEFAULT_SAFETY = 0.90
+KV_CHOICES = ("auto",) + tuple(gguf.KV_BYTES_PER_ELEM)
+
+
+def estimate_rss_mb(info: dict, ctx: int, kv_dtype: str = "q8_0",
+                    overhead_mb: int = COMPUTE_OVERHEAD_MB) -> float:
+    return round(info["size_mb"] + gguf.kv_mb(info, ctx, kv_dtype) + overhead_mb, 1)
+
+
+def kv_cache_table(info: dict, ctx_list: tuple[int, ...] = (512, 1024, 2048, 4096, 8192)) -> list[dict]:
+    """KV-cache management report: how much each context really costs."""
+    return [
+        {
+            "ctx": c,
+            "f16_mb": gguf.kv_mb(info, c, "f16"),
+            "q8_0_mb": gguf.kv_mb(info, c, "q8_0"),
+            "q4_0_mb": gguf.kv_mb(info, c, "q4_0"),
+        }
+        for c in ctx_list
+        if c <= info.get("context_length", c)
+    ]
+
+
+def make_plan(info: dict, mem: dict, cpu: dict, *,
+              ctx_request: int | None = None,
+              kv_dtype: str = "q8_0",
+              threads: int | None = None,
+              flash_attn: bool = True,
+              mmap: bool = False,
+              safety: float = DEFAULT_SAFETY,
+              reserve_mb: int = DEFAULT_RESERVE_MB,
+              overhead_mb: int = COMPUTE_OVERHEAD_MB) -> dict:
+    """Build an adaptive llama.cpp configuration for the current RAM state."""
+    usable_mb = max(0.0, (mem.get("available_mb", 0) - reserve_mb) * safety)
+    budget_for_kv_mb = usable_mb - info["size_mb"] - overhead_mb
+    if budget_for_kv_mb <= 0:
+        raise MemoryError(
+            f"only {usable_mb:.0f} MB usable for a {info['size_mb']:.0f} MB model"
+        )
+
+    model_ctx = info.get("context_length", 0) or 4096
+    wanted = ctx_request or model_ctx
+
+    # Quality-first policy: keep f16 KV unless the wanted context does not fit.
+    if kv_dtype == "auto":
+        f16_per_token_mb = gguf.kv_bytes(info, 1, "f16") / 1024 / 1024
+        if wanted * f16_per_token_mb <= budget_for_kv_mb:
+            kv_dtype = "f16"
+        else:
+            kv_dtype = "q8_0"
+    if kv_dtype not in gguf.KV_BYTES_PER_ELEM:
+        raise ValueError(f"unsupported kv dtype {kv_dtype}")
+
+    per_token_mb = gguf.kv_bytes(info, 1, kv_dtype) / 1024 / 1024
+    if per_token_mb <= 0:
+        raise ValueError("model has unusable KV geometry")
+    max_ctx = int(budget_for_kv_mb / per_token_mb)
+    ctx = max(MIN_CONTEXT, min(wanted, model_ctx, max_ctx))
+
+    cores = max(1, int(cpu.get("cores", 4)))
+    # Leave a core or two for Android/Termux housekeeping.
+    thread_cap = max(2, cores - 2) if cores > 2 else cores
+    chosen_threads = min(threads or thread_cap, cores)
+
+    batch = min(512, max(128, ctx // 4))
+    ubatch = min(128, batch)
+
+    return {
+        "engine": "MINERVA",
+        "model": info["path"],
+        "quant": info["quant"],
+        "kv_dtype": kv_dtype,
+        "ctx": ctx,
+        "max_ctx_allowed": max_ctx,
+        "model_ctx": model_ctx,
+        "threads": chosen_threads,
+        "threads_batch": chosen_threads,
+        "batch": batch,
+        "ubatch": ubatch,
+        "flash_attn": flash_attn,
+        "mmap": mmap,
+        "safety": safety,
+        "reserve_mb": reserve_mb,
+        "overhead_mb": overhead_mb,
+        "estimated_rss_mb": estimate_rss_mb(info, ctx, kv_dtype, overhead_mb),
+        "estimated_kv_mb": gguf.kv_mb(info, ctx, kv_dtype),
+        "ram_budget_mb": round(usable_mb, 1),
+        "warnings": [] if ctx >= wanted else [
+            f"context reduced {wanted} -> {ctx} to fit {usable_mb:.0f} MB budget"
+        ],
+    }
+
+
+def baseline_config(info: dict, *, threads: int = 4) -> dict:
+    """Stock-style llama.cpp settings used as the comparison baseline."""
+    return {
+        "engine": "baseline",
+        "model": info["path"],
+        "quant": info["quant"],
+        "kv_dtype": "f16",
+        "ctx": info.get("context_length", 4096),
+        "threads": threads,
+        "threads_batch": threads,
+        "batch": 512,
+        "ubatch": 512,
+        "flash_attn": False,
+        "mmap": True,
+        "estimated_rss_mb": estimate_rss_mb(
+            info, info.get("context_length", 4096), "f16"
+        ),
+        "warnings": [],
+    }
+
+
+def to_flags(config: dict, *, prompt: str, n_predict: int = 64,
+             single_turn: bool = True) -> list[str]:
+    """Translate a plan into llama-cli arguments."""
+    flags = [
+        "-m", config["model"],
+        "-p", prompt,
+        "-n", str(n_predict),
+        "-t", str(config.get("threads", 4)),
+        "-tb", str(config.get("threads_batch", config.get("threads", 4))),
+        "-c", str(config["ctx"]),
+        "-b", str(config.get("batch", 512)),
+        "-ub", str(config.get("ubatch", 128)),
+        "--no-warmup",
+        "-lm", "mmap" if config.get("mmap", True) else "none",
+        "--temp", "0",
+        "-s", str(config.get("seed", 42)),
+    ]
+    if single_turn:
+        flags.append("-st")
+    flags += ["-fa", "on" if config.get("flash_attn") else "off"]
+    kv = config.get("kv_dtype", "f16")
+    if kv != "f16":
+        flags += ["--cache-type-k", kv, "--cache-type-v", kv]
+    return flags
+
+
+def to_server_flags(config: dict, *, port: int, host: str = "127.0.0.1") -> list[str]:
+    """Translate a plan into llama-server arguments."""
+    flags = [
+        "-m", config["model"],
+        "-c", str(config["ctx"]),
+        "-t", str(config.get("threads", 4)),
+        "-tb", str(config.get("threads_batch", config.get("threads", 4))),
+        "-b", str(config.get("batch", 512)),
+        "-ub", str(config.get("ubatch", 128)),
+        "-np", "1",
+        "--host", host,
+        "--port", str(port),
+        "--no-webui",
+        "-lm", "mmap" if config.get("mmap", True) else "none",
+        "-fa", "on" if config.get("flash_attn") else "off",
+        "--temp", "0",
+        "-s", str(config.get("seed", 42)),
+    ]
+    kv = config.get("kv_dtype", "f16")
+    if kv not in ("f16", "auto"):
+        flags += ["-ctk", kv, "-ctv", kv]
+    return flags

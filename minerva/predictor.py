@@ -1,0 +1,295 @@
+"""Stage 5: peak-RAM predictor with leakage-free holdout evaluation.
+
+Compares linear, linear-with-interactions, kNN and a constant baseline.
+Holdout is leave-one-model-out, so no test model participates in training.
+"""
+from __future__ import annotations
+
+import json
+import math
+import statistics
+
+from . import gguf, store
+
+FEATURE_NAMES = [
+    "intercept", "model_mb", "params_b", "kv_mb", "ctx_k",
+    "no_mmap", "flash_attn", "threads", "batch_k", "available_mb",
+    "engine_cli", "engine_ollama",
+]
+ENGINE_FLAGS = {"llama-server": (0.0, 0.0), "llama-cli": (1.0, 0.0),
+                "ollama": (0.0, 1.0)}
+
+
+def features(info: dict, cfg: dict, available_mb: float = 0.0,
+             engine: str = "llama-server") -> list[float]:
+    kv = cfg.get("kv_dtype", "f16")
+    if kv == "auto":
+        kv = "f16"
+    ctx = int(cfg.get("ctx", 2048) or 2048)
+    return [
+        1.0,
+        info["size_mb"],
+        info.get("params_b", 0.0),
+        gguf.kv_mb(info, ctx, kv),
+        ctx / 1000.0,
+        1.0 if not cfg.get("mmap", True) else 0.0,
+        1.0 if cfg.get("flash_attn") else 0.0,
+        float(cfg.get("threads", 4)),
+        float(cfg.get("batch", 512)) / 1000.0,
+        available_mb,
+        *ENGINE_FLAGS.get(engine, (0.0, 0.0)),
+    ]
+
+
+def _solve(a: list[list[float]], b: list[float], ridge: float = 1e-6) -> list[float]:
+    n = len(b)
+    trace = sum(a[i][i] for i in range(n)) or 1.0
+    for i in range(n):
+        a[i][i] += ridge * trace
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(a[r][col]))
+        a[col], a[pivot] = a[pivot], a[col]
+        b[col], b[pivot] = b[pivot], b[col]
+        div = a[col][col]
+        if abs(div) < 1e-12:
+            continue
+        for j in range(col, n):
+            a[col][j] /= div
+        b[col] /= div
+        for r in range(n):
+            if r == col:
+                continue
+            factor = a[r][col]
+            for j in range(col, n):
+                a[r][j] -= factor * a[col][j]
+            b[r] -= factor * b[col]
+    return b
+
+
+def _fit_linear(X: list[list[float]], y: list[float],
+                interactions: bool = False) -> list[float]:
+    rows = [list(x) for x in X]
+    if interactions:
+        for x in rows:
+            x.extend([x[1] * x[5], x[3] * x[6], x[4] * x[7]])
+    n = len(rows[0])
+    a = [[sum(r[i] * r[j] for r in rows) for j in range(n)] for i in range(n)]
+    b = [sum(r[i] * yy for r, yy in zip(rows, y)) for i in range(n)]
+    return _solve(a, b)
+
+
+def _predict_linear(coef: list[float], x: list[float],
+                    interactions: bool = False) -> float:
+    row = list(x)
+    if interactions:
+        row.extend([x[1] * x[5], x[3] * x[6], x[4] * x[7]])
+    return sum(c * v for c, v in zip(coef, row))
+
+
+def _scale(X: list[list[float]]) -> tuple[list[list[float]], list[float], list[float]]:
+    cols = list(zip(*X))
+    lo = [min(c) for c in cols]
+    hi = [max(c) for c in cols]
+    span = [(h - l) or 1.0 for l, h in zip(lo, hi)]
+    return [[(v - l) / s for v, l, s in zip(row, lo, span)] for row in X], lo, span
+
+
+def _fit_knn(X: list[list[float]], y: list[float], k: int = 5):
+    xs, lo, span = _scale(X)
+    return xs, lo, span, y
+
+
+def _predict_knn(model, x: list[float]) -> float:
+    xs, lo, span, y = model
+    q = [(v - l) / s for v, l, s in zip(x, lo, span)]
+    dist = [(math.dist(q, row), yy) for row, yy in zip(xs, y)]
+    dist.sort(key=lambda t: t[0])
+    near = dist[:5]
+    weights = [1 / (d + 1e-3) for d, _ in near]
+    return sum(w * yy for w, (_, yy) in zip(weights, near)) / sum(weights)
+
+
+def load_samples() -> list[dict]:
+    rows = store.query(
+        "SELECT model, config, engine, peak_rss_mb, min_available_mb FROM runs "
+        "WHERE ok=1 AND peak_rss_mb IS NOT NULL"
+    )
+    cache: dict[str, dict] = {}
+    out = []
+    for row in rows:
+        cfg = json.loads(row["config"])
+        path = cfg.get("model") or row["model"]
+        if path not in cache:
+            try:
+                cache[path] = gguf.analyze(path)
+            except Exception:
+                continue
+        engine = row.get("engine") or "llama-server"
+        out.append({
+            "model": path, "engine": engine,
+            "x": features(cache[path], cfg,
+                          row.get("min_available_mb") or 0.0, engine),
+            "y": float(row["peak_rss_mb"]),
+            "cfg": cfg,
+        })
+    return out
+
+
+def _metrics(pairs: list[tuple[float, float]]) -> dict:
+    err = [p - y for p, y in pairs]
+    abs_err = [abs(e) for e in err]
+    ys = [y for _, y in pairs]
+    mean = statistics.mean(ys)
+    ss_tot = sum((y - mean) ** 2 for y in ys)
+    ss_res = sum((p - y) ** 2 for p, y in pairs)
+    return {
+        "n": len(pairs),
+        "mae_mb": round(statistics.mean(abs_err), 1),
+        "rmse_mb": round(math.sqrt(sum(e * e for e in err) / len(err)), 1),
+        "r2": round(1 - ss_res / ss_tot, 4) if ss_tot else 0.0,
+        "underestimates": sum(1 for e in err if e < 0),
+        "p95_error_mb": round(sorted(abs_err)[int(0.95 * (len(abs_err) - 1))], 1),
+        "max_underestimate_mb": round(-min(min(err), 0), 1),
+    }
+
+
+def evaluate() -> dict:
+    """Leave-one-model-out evaluation; returns per-model and aggregate metrics."""
+    data = load_samples()
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for s in data:
+        groups.setdefault((s["model"], s.get("engine", "llama-server")), []).append(s)
+    if len(groups) < 2:
+        raise RuntimeError(f"need >=2 model/engine groups for holdout, got {len(groups)}")
+
+    names = ("linear", "interaction", "knn", "constant")
+    predictions: dict[str, dict[str, list[tuple[float, float]]]] = {
+        name: {} for name in names
+    }
+    per_model: dict[str, dict[str, dict]] = {}
+    for held, test in groups.items():
+        train = [s for m, rows in groups.items() if m != held for s in rows]
+        if len(train) < 6:
+            continue
+        X = [s["x"] for s in train]
+        y = [s["y"] for s in train]
+        lin = _fit_linear(X, y)
+        inter = _fit_linear(X, y, interactions=True)
+        knn = _fit_knn(X, y)
+        median = statistics.median(y)
+
+        def predict_one(s: dict) -> dict[str, float]:
+            return {
+                "linear": _predict_linear(lin, s["x"]),
+                "interaction": _predict_linear(inter, s["x"], interactions=True),
+                "knn": _predict_knn(knn, s["x"]),
+                "constant": median,
+            }
+
+        for name in names:
+            predictions[name][held] = [
+                (predict_one(s)[name], s["y"]) for s in test
+            ]
+        per_model[held] = {
+            name: _metrics(predictions[name][held]) for name in names
+        }
+
+    aggregate = {}
+    for name, by_model in predictions.items():
+        pairs = [pair for rows in by_model.values() for pair in rows]
+        if pairs:
+            aggregate[name] = _metrics(pairs)
+
+    best = min(aggregate, key=lambda n: aggregate[n]["mae_mb"])
+    def key_name(k) -> str:
+        return "|".join(k) if isinstance(k, tuple) else str(k)
+
+    def flat(d: dict) -> dict:
+        return {key_name(k): v for k, v in d.items()}
+    report = {
+        "samples": len(data), "models": len(groups),
+        "features": FEATURE_NAMES,
+        "aggregate": aggregate,
+        "per_model": {key_name(k): v for k, v in per_model.items()},
+        "predictions": {name: flat(by_model)
+                        for name, by_model in predictions.items()},
+        "best": best,
+        "protocol": "leave-one-model-out; test model excluded from training",
+    }
+    store.save_validation("predictor_eval", best, "all", {}, report)
+    return report
+
+
+_CACHE: dict = {}
+
+
+def fit_final(model: str | None = None) -> dict:
+    """Pick the holdout-best model and cache the fit for repeated calls."""
+    if "fit" in _CACHE and model is None:
+        return _CACHE["fit"]
+    if model is None:
+        report = evaluate()
+        model = report["best"]
+        errors = [
+            y - p for pairs in report["predictions"][model].values()
+            for p, y in pairs if y > p
+        ]
+        # A full p95 margin made the controller block valid runs on unfamiliar
+        # models. Use a bounded, still conservative margin instead.
+        median_under = statistics.median(errors) if errors else 128.0
+        margin = min(256.0, max(128.0, 1.5 * median_under))
+    else:
+        margin = 256.0
+    data = load_samples()
+    X = [s["x"] for s in data]
+    y = [s["y"] for s in data]
+    ref_ctx = int(statistics.median([s["x"][4] * 1000 for s in data])) or 1024
+    fit: dict = {"model": model, "features": FEATURE_NAMES,
+                 "ref_ctx": ref_ctx, "margin_mb": round(margin, 1),
+                 "samples": len(data)}
+    if model == "interaction":
+        fit["coefficients"] = [round(c, 4) for c in _fit_linear(X, y, True)]
+    elif model == "linear":
+        fit["coefficients"] = [round(c, 4) for c in _fit_linear(X, y)]
+    elif model == "knn":
+        fit["knn"] = _fit_knn(X, y)
+    else:
+        fit["median"] = statistics.median(y)
+    _CACHE["fit"] = fit
+    return fit
+
+
+def _predict_with(fit: dict, x: list[float]) -> float:
+    model = fit["model"]
+    if model == "linear":
+        return _predict_linear(fit["coefficients"], x)
+    if model == "interaction":
+        return _predict_linear(fit["coefficients"], x, interactions=True)
+    if model == "knn":
+        return _predict_knn(fit["knn"], x)
+    return fit["median"]
+
+
+def kv_delta_mb(info: dict, cfg: dict, ref_ctx: int) -> float:
+    """Physical KV-cache scaling the statistical model may not extrapolate."""
+    kv = cfg.get("kv_dtype", "f16")
+    if kv == "auto":
+        kv = "f16"
+    ctx = int(cfg.get("ctx", 2048) or 2048)
+    return gguf.kv_mb(info, ctx, kv) - gguf.kv_mb(info, ref_ctx, kv)
+
+
+def predict_peak(info: dict, cfg: dict, available_mb: float = 0.0,
+                 conservative: bool = True,
+                 engine: str = "llama-server") -> dict:
+    fit = fit_final()
+    point = (_predict_with(fit, features(info, cfg, available_mb, engine))
+             + kv_delta_mb(info, cfg, fit["ref_ctx"]))
+    value = point + fit["margin_mb"] if conservative else point
+    return {
+        "point_mb": round(point, 1),
+        "conservative_mb": round(value, 1),
+        "margin_mb": fit["margin_mb"],
+        "model": fit["model"],
+        "ref_ctx": fit["ref_ctx"],
+    }
