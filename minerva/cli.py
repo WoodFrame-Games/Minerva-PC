@@ -278,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
         elif mode == "model":
             _dump(model_catalog.describe(args.model))
         elif mode == "budget":
-            from . import budget as bmod, gguf
+            from . import budget as bmod
             info = gguf.analyze(args.model)
             bm = bmod.BudgetManager(info, engine=args.engine)
             cfg = {"model": args.model, "ctx": args.ctx, "kv_dtype": "f16",

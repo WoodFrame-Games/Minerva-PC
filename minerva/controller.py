@@ -22,7 +22,8 @@ class AdaptiveController:
         self.budget = budget.BudgetManager(self.info, reserve_mb=reserve_mb,
                                            safety=safety)
         self.max_restarts = max_restarts
-        self.restarts = 0
+        self.restarts = 0          # reset for every request
+        self.total_restarts = 0    # cumulative journal counter
         self.bin = bin_path
         self.session = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
         self.config = self._recommend()
@@ -53,25 +54,33 @@ class AdaptiveController:
                 cfg["threads_batch"] = cfg["threads"]
         return cfg
 
+    def _bump_restart(self, reason: str) -> None:
+        self.restarts += 1
+        self.total_restarts += 1
+        self._event("warn",
+                    f"{reason}: restart {self.restarts}/{self.max_restarts}",
+                    self.config)
+
     def preflight(self) -> bool:
-        self.budget.refresh()
-        assessment = self.budget.assess(self.config)
-        if assessment["level"] == "danger":
+        """Check the initial config, then every cheaper fallback candidate."""
+        for attempt in range(self.max_restarts + 1):
+            self.budget.refresh()
+            assessment = self.budget.assess(self.config)
+            if assessment["level"] != "danger":
+                if assessment["level"] == "warn":
+                    self._event("warn",
+                                f"risk ratio {assessment['risk_ratio']}; "
+                                "considering context reduction", self.config)
+                return True
             self._event("error",
-                        f"blocked unsafe config: predicted {assessment['prediction']['conservative_mb']} MB "
+                        f"blocked unsafe config: predicted "
+                        f"{assessment['prediction']['conservative_mb']} MB "
                         f"> budget {assessment['budget_mb']} MB", self.config)
-            if self.restarts < self.max_restarts:
-                self.config = self._recommend(force_cheaper=True)
-                self.restarts += 1
-                self._event("warn", f"retry {self.restarts}/{self.max_restarts} with cheaper config",
-                            self.config)
-                return self.preflight() if self.restarts < self.max_restarts else False
-            return False
-        if assessment["level"] == "warn":
-            self._event("warn",
-                        f"risk ratio {assessment['risk_ratio']}; considering context reduction",
-                        self.config)
-        return True
+            if attempt >= self.max_restarts:
+                break
+            self.config = self._recommend(force_cheaper=True)
+            self._bump_restart("preflight fallback")
+        return False
 
     def _start(self) -> None:
         self.server = server_runner.Server(self.config, self.bin)
@@ -102,13 +111,12 @@ class AdaptiveController:
         if self.restarts >= self.max_restarts:
             self._event("error", f"restart limit reached ({reason}); keeping current config")
             return False
-        self._event("warn", f"restarting safely: {reason}, drop={avail_drop:.0f} MB")
         self._stop()
         self.config = self._recommend(force_cheaper=True)
         if self.budget.snapshot["cpu_load_pct"] > 85 and self.config.get("threads", 2) > 2:
             self.config["threads"] -= 1
             self.config["threads_batch"] = self.config["threads"]
-        self.restarts += 1
+        self._bump_restart(f"post-request check: {reason}, drop={avail_drop:.0f} MB")
         self._start()
         return True
 
@@ -118,6 +126,7 @@ class AdaptiveController:
         started = time.monotonic()
         avail_before = monitor.monitor_command()["available_mb"]
         errors = 0
+        self.restarts = 0  # per-request budget; total_restarts keeps history
         if not self.preflight():
             result = {"ok": False, "answer": "", "error": "unsafe configuration",
                       "prompt": prompt}
@@ -157,7 +166,9 @@ class AdaptiveController:
                 }
                 store.save_metrics3(self.session, self.model, self.config, metrics)
                 result = dict(r)
-                result.update({"ok": True, "prompt": prompt, "metrics": metrics})
+                result.update({"ok": True, "prompt": prompt, "metrics": metrics,
+                               "restarts": self.restarts,
+                               "total_restarts": self.total_restarts})
                 self._restart_if_needed("post-request check")
                 return result
             except Exception as exc:  # network hiccup, server crash, etc.
@@ -168,8 +179,7 @@ class AdaptiveController:
                 if attempt >= self.max_restarts:
                     break
                 self.config = self._recommend(force_cheaper=True)
-                self.restarts += 1
-                self._event("warn", f"retry {self.restarts}/{self.max_restarts}")
+                self._bump_restart("request retry")
                 self._start()
 
         store.save_metrics3(self.session, self.model, self.config, {

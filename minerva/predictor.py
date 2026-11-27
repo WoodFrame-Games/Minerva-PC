@@ -160,7 +160,18 @@ def evaluate() -> dict:
     for s in data:
         groups.setdefault((s["model"], s.get("engine", "llama-server")), []).append(s)
     if len(groups) < 2:
-        raise RuntimeError(f"need >=2 model/engine groups for holdout, got {len(groups)}")
+        # Fresh install: no measurements yet. Report an empty evaluation and
+        # let the caller fall back to the analytic estimator (see fit_final).
+        report = {
+            "samples": len(data), "groups": len(groups), "models": len(groups),
+            "features": FEATURE_NAMES, "aggregate": {}, "per_model": {},
+            "predictions": {n: {} for n in
+                            ("linear", "interaction", "knn", "constant")},
+            "best": "analytic",
+            "protocol": "insufficient data; analytic fallback used",
+        }
+        store.save_validation("predictor_eval", "analytic", "all", {}, report)
+        return report
 
     names = ("linear", "interaction", "knn", "constant")
     predictions: dict[str, dict[str, list[tuple[float, float]]]] = {
@@ -231,7 +242,7 @@ def fit_final(model: str | None = None) -> dict:
         report = evaluate()
         model = report["best"]
         errors = [
-            y - p for pairs in report["predictions"][model].values()
+            y - p for pairs in report["predictions"].get(model, {}).values()
             for p, y in pairs if y > p
         ]
         # A full p95 margin made the controller block valid runs on unfamiliar
@@ -240,7 +251,17 @@ def fit_final(model: str | None = None) -> dict:
         margin = min(256.0, max(128.0, 1.5 * median_under))
     else:
         margin = 256.0
+    if model == "analytic":
+        fit = {"model": "analytic", "features": FEATURE_NAMES,
+               "ref_ctx": 2048, "margin_mb": 256.0, "samples": 0}
+        _CACHE["fit"] = fit
+        return fit
     data = load_samples()
+    if not data:
+        fit = {"model": "analytic", "features": FEATURE_NAMES,
+               "ref_ctx": 2048, "margin_mb": 256.0, "samples": 0}
+        _CACHE["fit"] = fit
+        return fit
     X = [s["x"] for s in data]
     y = [s["y"] for s in data]
     ref_ctx = int(statistics.median([s["x"][4] * 1000 for s in data])) or 1024
@@ -279,12 +300,31 @@ def kv_delta_mb(info: dict, cfg: dict, ref_ctx: int) -> float:
     return gguf.kv_mb(info, ctx, kv) - gguf.kv_mb(info, ref_ctx, kv)
 
 
+ENGINE_OVERHEAD_MB = {"llama-server": 48.0, "llama-cli": 0.0, "ollama": 200.0}
+
+
+def analytic_peak(info: dict, cfg: dict,
+                  engine: str = "llama-server") -> float:
+    """Data-free fallback: model weights + KV cache + fixed overhead."""
+    from . import planner
+    kv = cfg.get("kv_dtype", "f16")
+    if kv == "auto":
+        kv = "f16"
+    return planner.estimate_rss_mb(
+        info, int(cfg.get("ctx", 2048) or 2048), kv,
+        planner.COMPUTE_OVERHEAD_MB + ENGINE_OVERHEAD_MB.get(engine, 0.0),
+    )
+
+
 def predict_peak(info: dict, cfg: dict, available_mb: float = 0.0,
                  conservative: bool = True,
                  engine: str = "llama-server") -> dict:
     fit = fit_final()
-    point = (_predict_with(fit, features(info, cfg, available_mb, engine))
-             + kv_delta_mb(info, cfg, fit["ref_ctx"]))
+    if fit["model"] == "analytic":
+        point = analytic_peak(info, cfg, engine)
+    else:
+        point = (_predict_with(fit, features(info, cfg, available_mb, engine))
+                 + kv_delta_mb(info, cfg, fit["ref_ctx"]))
     value = point + fit["margin_mb"] if conservative else point
     return {
         "point_mb": round(point, 1),

@@ -56,44 +56,78 @@ class UnifiedController(AdaptiveController):
         started = time.monotonic()
         avail_before = monitor.monitor_command()["available_mb"]
         errors = 0
+        self.restarts = 0  # per-request budget; total_restarts keeps history
         if not self.preflight():
-            store.save_metrics3(self.session, self.model, self.config, {
-                "avail_before_mb": avail_before, "errors": 1,
-                "restarts": self.restarts,
-            })
+            metrics = {
+                "avail_before_mb": avail_before,
+                "avail_after_mb": monitor.monitor_command()["available_mb"],
+                "errors": 1, "restarts": self.restarts,
+                "predicted_mb": self.budget.predict(self.config)[
+                    "conservative_mb"],
+            }
+            store.save_metrics3(self.session, self.model, self.config, metrics,
+                                self.engine_name)
             return {"ok": False, "error": "unsafe configuration",
-                    "prompt": prompt}
-        try:
-            self._start()
-        except Exception as exc:
-            self._event("error", f"engine start failed: {exc}")
-            return {"ok": False, "error": str(exc), "prompt": prompt}
+                    "prompt": prompt, "engine": self.engine_name}
 
-        r = self.adapter.generate(prompt, n_predict, stream=stream)
-        m = self.monitor.summary() if self.monitor else {}
-        pred = self.budget.predict(self.config)["conservative_mb"]
-        rss = r.get("rss_mb") or m.get("peak_rss_mb")
-        hwm = r.get("hwm_mb") or m.get("vmhwm_mb")
-        vpeak = r.get("vpeak_mb") or m.get("vmpeak_mb")
-        q = quality.score_pair(prompt, r.get("content", ""))
+        last_error = None
+        for attempt in range(self.max_restarts + 1):
+            try:
+                self._start()
+                r = self.adapter.generate(prompt, n_predict, stream=stream)
+                if not r.get("ok", True):
+                    raise RuntimeError(
+                        f"engine returned failure: {r.get('error', 'unknown')}"
+                    )
+                m = self.monitor.summary() if self.monitor else {}
+                pred = self.budget.predict(self.config)["conservative_mb"]
+                rss = r.get("rss_mb") or m.get("peak_rss_mb")
+                hwm = r.get("hwm_mb") or m.get("vmhwm_mb")
+                vpeak = r.get("vpeak_mb") or m.get("vmpeak_mb")
+                q = quality.score_pair(prompt, r.get("content", ""))
+                metrics = {
+                    "peak_rss_mb": rss, "vmhwm_mb": hwm, "vmpeak_mb": vpeak,
+                    "ttft_s": r.get("ttft_s"), "prefill_ms": r.get("prefill_ms"),
+                    "decode_ms": r.get("decode_ms"), "tps": r.get("tps"),
+                    "load_s": r.get("load_s"), "avail_before_mb": avail_before,
+                    "avail_after_mb": monitor.monitor_command()["available_mb"],
+                    "errors": errors, "restarts": self.restarts,
+                    "quality": q, "predicted_mb": pred, "actual_mb": rss,
+                    "elapsed_s": round(time.monotonic() - started, 2),
+                }
+                store.save_metrics3(self.session, self.model, self.config,
+                                    metrics, self.engine_name)
+                store.save_cross_run(self.engine_name, self.model,
+                                     self.config, metrics)
+                result = dict(r)
+                result.update({"ok": True, "prompt": prompt,
+                               "engine": self.engine_name, "metrics": metrics,
+                               "restarts": self.restarts,
+                               "total_restarts": self.total_restarts})
+                self._restart_if_needed("post-request check")
+                return result
+            except Exception as exc:
+                errors += 1
+                last_error = str(exc)
+                self._event("error", f"{self.engine_name} failed: {last_error}")
+                self._stop()
+                if attempt >= self.max_restarts:
+                    break
+                self.config = self._recommend(force_cheaper=True)
+                self._bump_restart("engine recovery")
+                self._event("warn", "retrying with cheaper configuration")
+
         metrics = {
-            "peak_rss_mb": rss, "vmhwm_mb": hwm, "vmpeak_mb": vpeak,
-            "ttft_s": r.get("ttft_s"), "prefill_ms": r.get("prefill_ms"),
-            "decode_ms": r.get("decode_ms"), "tps": r.get("tps"),
-            "load_s": r.get("load_s"), "avail_before_mb": avail_before,
+            "avail_before_mb": avail_before,
             "avail_after_mb": monitor.monitor_command()["available_mb"],
-            "errors": errors, "restarts": self.restarts, "quality": q,
-            "predicted_mb": pred, "actual_mb": rss,
-            "elapsed_s": round(time.monotonic() - started, 2),
+            "errors": errors, "restarts": self.restarts,
+            "predicted_mb": self.budget.predict(self.config)["conservative_mb"],
         }
         store.save_metrics3(self.session, self.model, self.config, metrics,
                             self.engine_name)
         store.save_cross_run(self.engine_name, self.model, self.config, metrics)
-        result = dict(r)
-        result.update({"ok": r.get("ok", True), "prompt": prompt,
-                       "engine": self.engine_name, "metrics": metrics})
-        self._restart_if_needed("post-request check")
-        return result
+        return {"ok": False, "error": last_error, "prompt": prompt,
+                "engine": self.engine_name, "restarts": self.restarts}
 
     def close(self) -> None:
         self._stop()
