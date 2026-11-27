@@ -169,5 +169,31 @@ $M v4 report
 New modules: `engines/` (base, registry, llama-server, llama-cli, ollama),
 `model_catalog.py`, `selector.py`, `unified_controller.py`, `bench4.py`.
 
+## MINERVA 5.0 — hardware & runtime intelligence
+
+Hardware discovery (big.LITTLE, ARM features, cpufreq, telemetry limits),
+CPU thread/batch management, inferred thermal monitoring, runtime autotuning
+and hardware-aware predictors. See `VALIDATION5.md`.
+
+```bash
+M=~/minerva/bin/minerva
+$M v5 hardware
+$M v5 cpu
+$M v5 thermal
+$M v5 run --model ~/models/SmolLM2-135M-Instruct-Q4_K_M.gguf -p "What is 2+2?"
+$M v5 predict-perf
+$M v5 autotune --model ~/models/SmolLM2-135M-Instruct-Q4_K_M.gguf --trials 6
+$M v5 efficiency
+$M v5 compare --model ~/models/SmolLM2-135M-Instruct-Q4_K_M.gguf
+$M v5 soak --model ~/models/SmolLM2-135M-Instruct-Q4_K_M.gguf --duration 600
+$M v5 report
+```
+
+New modules: `hardware.py`, `cpu_manager.py`, `thermal.py`, `efficiency.py`,
+`autotuner.py`, `validation5.py`. New SQLite tables: `hardware_profiles`,
+`thermal_metrics`, `runtime_profiles`; `runs`/`metrics3` also carry
+`cores`, `freq_mhz`, `thermal_status`, `efficiency`.
+
 All raw results are in `~/minerva/minerva.db` (`probes`, `plans`, `runs`,
-`validation`, `metrics3`, `events`, `engines`, `cross_runs`).
+`validation`, `metrics3`, `events`, `engines`, `cross_runs`,
+`hardware_profiles`, `thermal_metrics`, `runtime_profiles`).

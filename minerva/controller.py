@@ -10,7 +10,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from . import budget, gguf, monitor, quality, server_runner, store
+from . import budget, gguf, hardware, monitor, quality, server_runner, store, thermal
 
 
 class AdaptiveController:
@@ -35,6 +35,15 @@ class AdaptiveController:
         self.monitor: monitor.ResourceMonitor | None = None
         self.events: list[dict] = []
         self._event("info", "session started", self.config)
+
+    def _hardware_context(self) -> dict:
+        hw = hardware.snapshot()
+        freq = hw.get("freq_mean_mhz") or 0
+        hw["freq_mhz"] = freq if isinstance(freq, (int, float)) else 0
+        hw["thermal_status"] = thermal.read()["status"]
+        hw["available_mb"] = monitor.monitor_command()["available_mb"]
+        hw["budget_mb"] = self.budget.budget_mb
+        return hw
 
     def _event(self, level: str, message: str, cfg: dict | None = None) -> None:
         rec = {"level": level, "message": message, "config": cfg or self.config,
@@ -149,6 +158,7 @@ class AdaptiveController:
         started = time.monotonic()
         avail_before = monitor.monitor_command()["available_mb"]
         errors = 0
+        hw = self._hardware_context()
         self.restarts = 0  # per-request budget; total_restarts keeps history
         if not self.preflight():
             result = {"ok": False, "answer": "", "error": "unsafe configuration",
@@ -158,7 +168,7 @@ class AdaptiveController:
                 "avail_after_mb": monitor.monitor_command()["available_mb"],
                 "errors": 1, "restarts": self.restarts,
                 "predicted_mb": self.budget.assess(self.config)["prediction"]["conservative_mb"],
-            })
+            }, hardware=hw)
             return result
 
         try:
@@ -170,7 +180,7 @@ class AdaptiveController:
                 "avail_before_mb": avail_before,
                 "avail_after_mb": monitor.monitor_command()["available_mb"],
                 "errors": 1, "restarts": self.restarts,
-            })
+            }, hardware=hw)
             return {"ok": False, "answer": "", "error": str(exc),
                     "prompt": prompt}
 
@@ -198,7 +208,8 @@ class AdaptiveController:
                     "predicted_mb": pred,
                     "actual_mb": m.get("peak_rss_mb"),
                 }
-                store.save_metrics3(self.session, self.model, self.config, metrics)
+                store.save_metrics3(self.session, self.model, self.config,
+                                    metrics, hardware=hw)
                 result = dict(r)
                 result.update({"ok": True, "prompt": prompt, "metrics": metrics,
                                "restarts": self.restarts,
@@ -233,7 +244,7 @@ class AdaptiveController:
             "avail_after_mb": monitor.monitor_command()["available_mb"],
             "errors": errors, "restarts": self.restarts,
             "predicted_mb": self.budget.predict(self.config)["conservative_mb"],
-        })
+        }, hardware=hw)
         return {"ok": False, "answer": "", "error": last_error,
                 "prompt": prompt, "restarts": self.restarts}
 

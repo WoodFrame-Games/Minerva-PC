@@ -1,0 +1,122 @@
+{
+  "timestamp": "2026-11-27T21:15:14+00:00",
+  "device": "aarch64 0.119.0-beta.2",
+  "arch": "aarch64",
+  "cores": 8,
+  "online": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "offline": [],
+  "features": [
+    "fp",
+    "asimd",
+    "evtstrm",
+    "aes",
+    "pmull",
+    "sha1",
+    "sha2",
+    "crc32",
+    "atomics",
+    "fphp",
+    "asimdhp",
+    "cpuid",
+    "asimdrdm",
+    "lrcpc",
+    "dcpop",
+    "asimddp"
+  ],
+  "clusters": {
+    "0xd05": {
+      "part": "0xd05",
+      "name": "Cortex-A55",
+      "cores": [
+        0,
+        1,
+        2,
+        3
+      ]
+    },
+    "0xd41": {
+      "part": "0xd41",
+      "name": "Cortex-A78",
+      "cores": [
+        4,
+        5,
+        6,
+        7
+      ]
+    }
+  },
+  "frequencies": {
+    "clusters": {
+      "0xd05": {
+        "cores": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "name": "Cortex-A55",
+        "scaling_cur_mhz": 1800.0,
+        "scaling_min_mhz": 1800.0,
+        "scaling_max_mhz": 2000.0,
+        "driver": "mtk-cpufreq-hw"
+      },
+      "0xd41": {
+        "cores": [
+          4,
+          5,
+          6,
+          7
+        ],
+        "name": "Cortex-A78",
+        "scaling_cur_mhz": 1900.0,
+        "scaling_min_mhz": 900.0,
+        "scaling_max_mhz": 1900.0,
+        "driver": "mtk-cpufreq-hw"
+      }
+    },
+    "denied": [
+      "cpu0/cpuinfo_cur_freq",
+      "cpu4/cpuinfo_cur_freq"
+    ]
+  },
+  "accelerators": {
+    "gpu_nodes": [
+      "/dev/dri/card0"
+    ],
+    "backend_libs": [
+      "libggml-base.so",
+      "libggml-cpu.so"
+    ],
+    "usable_backends": [],
+    "cuda": false,
+    "note": "CUDA/NVIDIA is not assumed on Android"
+  },
+  "capabilities": {
+    "root": false,
+    "cgroups": false,
+    "affinity_read": true,
+    "affinity_write_tested": false,
+    "sysfs_freq": true,
+    "sysfs_thermal_zones": 0,
+    "llama_engines": [
+      "llama-cli",
+      "llama-server"
+    ]
+  },
+  "limits": [
+    "no root: cannot set CPU governor or affinity policy",
+    "no cgroup memory controller available",
+    "no sysfs thermal zones: temperature must be inferred from frequency/throughput changes",
+    "cpuinfo_cur_freq denied: only scaling_cur_freq readable"
+  ],
+  "swap_mb": 6144.0
+}

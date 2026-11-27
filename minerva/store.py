@@ -51,7 +51,12 @@ def init_db() -> None:
                 restarts INTEGER DEFAULT 0,
                 quality REAL,
                 predicted_mb REAL,
-                actual_mb REAL
+                actual_mb REAL,
+                engine TEXT DEFAULT 'llama-server',
+                cores INTEGER DEFAULT 0,
+                freq_mhz REAL DEFAULT 0,
+                thermal_status TEXT DEFAULT '',
+                efficiency TEXT DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -67,6 +72,38 @@ def init_db() -> None:
                 section TEXT NOT NULL,
                 label TEXT NOT NULL,
                 model TEXT NOT NULL,
+                config TEXT NOT NULL,
+                metrics TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS hardware_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                device TEXT NOT NULL,
+                arch TEXT NOT NULL,
+                cores INTEGER NOT NULL,
+                online TEXT NOT NULL,
+                features TEXT NOT NULL,
+                clusters TEXT NOT NULL,
+                frequencies TEXT NOT NULL,
+                accelerators TEXT NOT NULL,
+                capabilities TEXT NOT NULL,
+                limits TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS thermal_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                source TEXT NOT NULL,
+                temp_c REAL,
+                status TEXT NOT NULL,
+                throttling INTEGER NOT NULL,
+                detail TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS runtime_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                device TEXT NOT NULL,
+                model TEXT NOT NULL,
+                engine TEXT NOT NULL,
                 config TEXT NOT NULL,
                 metrics TEXT NOT NULL
             );
@@ -118,6 +155,66 @@ def init_db() -> None:
                         f"ALTER TABLE {table} ADD COLUMN engine TEXT "
                         "DEFAULT 'llama-server'"
                     )
+                for col, decl in (("cores", "INTEGER DEFAULT 0"),
+                                  ("freq_mhz", "REAL DEFAULT 0"),
+                                  ("thermal_status", "TEXT DEFAULT ''"),
+                                  ("efficiency", "TEXT DEFAULT ''")):
+                    if col not in cols:
+                        con.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {col} {decl}"
+                        )
+
+
+def save_hardware_profile(data: dict) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            """INSERT INTO hardware_profiles
+               (ts, device, arch, cores, online, features, clusters,
+                frequencies, accelerators, capabilities, limits)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (data.get("timestamp", ""), data.get("device", ""),
+             data.get("arch", ""), int(data.get("cores", 0)),
+             json.dumps(data.get("online", [])),
+             json.dumps(data.get("features", []), ensure_ascii=False),
+             json.dumps(data.get("clusters", {}), ensure_ascii=False),
+             json.dumps(data.get("frequencies", {}), ensure_ascii=False),
+             json.dumps(data.get("accelerators", {}), ensure_ascii=False),
+             json.dumps(data.get("capabilities", {}), ensure_ascii=False),
+             json.dumps(data.get("limits", []), ensure_ascii=False)),
+        )
+        return cur.lastrowid
+
+
+def save_thermal(data: dict) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            """INSERT INTO thermal_metrics
+               (ts, source, temp_c, status, throttling, detail)
+               VALUES (?,?,?,?,?,?)""",
+            (data.get("timestamp", ""), data.get("source", "unknown"),
+             data.get("temp_c"), data.get("status", "unknown"),
+             int(bool(data.get("throttling"))),
+             json.dumps(data.get("detail", {}), ensure_ascii=False)),
+        )
+        return cur.lastrowid
+
+
+def save_runtime_profile(device: str, model: str, engine: str,
+                         config: dict, metrics: dict) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            """INSERT INTO runtime_profiles
+               (ts, device, model, engine, config, metrics)
+               VALUES (?,?,?,?,?,?)""",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             device, model, engine,
+             json.dumps(config, ensure_ascii=False),
+             json.dumps(metrics, ensure_ascii=False)),
+        )
+        return cur.lastrowid
 
 
 def save_engine(name: str, version: str, detected: bool,
@@ -169,15 +266,17 @@ def save_plan(data: dict) -> int:
         return cur.lastrowid
 
 
-def save_run(data: dict, quality: float | None = None) -> int:
+def save_run(data: dict, quality: float | None = None,
+             hardware: dict | None = None) -> int:
     init_db()
     with connect() as con:
         cur = con.execute(
             """INSERT INTO runs
                (ts, label, engine, model, quant, config, prompt, answer,
                 prompt_tps, gen_tps, peak_rss_mb, peak_hwm_mb, min_available_mb,
-                elapsed_s, returncode, ok, rlimit_as_mb, quality)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                elapsed_s, returncode, ok, rlimit_as_mb, quality,
+                cores, freq_mhz, thermal_status)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 data.get("timestamp", ""), data.get("label", ""),
                 data.get("engine", ""), data.get("model", ""),
@@ -189,13 +288,17 @@ def save_run(data: dict, quality: float | None = None) -> int:
                 data.get("min_available_mb"), data.get("elapsed_s"),
                 data.get("returncode"), int(bool(data.get("ok"))),
                 data.get("rlimit_as_mb"), quality,
+                (hardware or {}).get("cores", 0),
+                (hardware or {}).get("freq_mhz", 0),
+                (hardware or {}).get("thermal_status", ""),
             ),
         )
         return cur.lastrowid
 
 
 def save_metrics3(session: str, model: str, config: dict, metrics: dict,
-                  engine: str = "llama-server") -> int:
+                  engine: str = "llama-server",
+                  hardware: dict | None = None) -> int:
     init_db()
     with connect() as con:
         cur = con.execute(
@@ -203,8 +306,8 @@ def save_metrics3(session: str, model: str, config: dict, metrics: dict,
                (ts, session, model, config, peak_rss_mb, vmhwm_mb, vmpeak_mb,
                 ttft_s, prefill_ms, decode_ms, tps, load_s, avail_before_mb,
                 avail_after_mb, errors, restarts, quality, predicted_mb, actual_mb,
-                 engine)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 engine, cores, freq_mhz, thermal_status, efficiency)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (datetime.now(timezone.utc).isoformat(timespec="seconds"),
              session, model, json.dumps(config, ensure_ascii=False),
              metrics.get("peak_rss_mb"), metrics.get("vmhwm_mb"),
@@ -214,7 +317,12 @@ def save_metrics3(session: str, model: str, config: dict, metrics: dict,
              metrics.get("avail_before_mb"), metrics.get("avail_after_mb"),
              int(bool(metrics.get("errors"))), int(metrics.get("restarts") or 0),
              metrics.get("quality"), metrics.get("predicted_mb"),
-             metrics.get("actual_mb"), engine),
+             metrics.get("actual_mb"), engine,
+              (hardware or {}).get("cores", 0),
+              (hardware or {}).get("freq_mhz", 0),
+              (hardware or {}).get("thermal_status", ""),
+              json.dumps((hardware or {}).get("efficiency", {}),
+                         ensure_ascii=False)),
         )
         return cur.lastrowid
 

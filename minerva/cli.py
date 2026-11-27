@@ -101,6 +101,21 @@ def build_parser() -> argparse.ArgumentParser:
     v4.add_argument("--prompts", type=int, default=4)
     v4.add_argument("--repeats", type=int, default=3)
     v4.add_argument("--n", type=int, default=20)
+
+    v5 = sub.add_parser("v5", help="MINERVA 5.0 hardware/runtime intelligence")
+    v5.add_argument("mode", choices=["hardware", "cpu", "thermal", "run",
+                                     "predict-perf", "autotune", "efficiency",
+                                     "soak", "compare", "report"])
+    v5.add_argument("--model", default=DEFAULT_MODEL)
+    v5.add_argument("--engine", default="llama-server")
+    v5.add_argument("-p", "--prompt", default="What is 2+2? Answer briefly.")
+    v5.add_argument("--n", type=int, default=16)
+    v5.add_argument("--ctx", type=int, default=1024)
+    v5.add_argument("--prompts", type=int, default=2)
+    v5.add_argument("--repeats", type=int, default=2)
+    v5.add_argument("--trials", type=int, default=12)
+    v5.add_argument("--duration", type=int, default=600)
+    v5.add_argument("--limit", type=int, default=40)
     return p
 
 
@@ -304,6 +319,69 @@ def main(argv: list[str] | None = None) -> int:
             _dump(predictor.evaluate())
         elif mode == "report":
             bench4.report()
+        return 0
+
+    if cmd == "v5":
+        from . import (autotuner, cpu_manager, efficiency, hardware,
+                       predictor, thermal)
+        from .unified_controller import UnifiedController
+        mode = args.mode
+        if mode == "hardware":
+            _dump(hardware.detect(save=True))
+        elif mode == "cpu":
+            _dump(cpu_manager.describe())
+        elif mode == "thermal":
+            _dump({"read": thermal.read(), "sensors": thermal.sensors()})
+        elif mode == "run":
+            ctrl = UnifiedController(args.model, engine=args.engine)
+            r = ctrl.generate(args.prompt, n_predict=args.n)
+            print(r.get("content") or r.get("answer") or r.get("error"))
+            if r.get("ok"):
+                print(f"[engine={r['engine']}] {json.dumps(r['metrics'])}",
+                      file=sys.stderr)
+            ctrl.close()
+            return 0 if r.get("ok") else 1
+        elif mode == "predict-perf":
+            info = gguf.analyze(args.model)
+            ev = predictor.evaluate_performance()
+            pred = predictor.predict_performance(info, {
+                "model": args.model, "ctx": args.ctx, "kv_dtype": "f16",
+                "mmap": False, "flash_attn": True, "threads": 4,
+                "batch": 512, "ubatch": 128,
+            }, engine=args.engine)
+            _dump({"evaluation": ev, "prediction": pred})
+        elif mode == "autotune":
+            result = autotuner.RuntimeAutotuner(
+                args.model, args.engine
+            ).search(n_predict=args.n, repeats=args.repeats,
+                     ctx=args.ctx, prompts=args.prompts,
+                     max_trials=args.trials)
+            _dump(result)
+        elif mode == "efficiency":
+            rows = store.query(
+                "SELECT efficiency FROM metrics3 WHERE efficiency!='' "
+                "ORDER BY id DESC LIMIT ?", (args.limit,))
+            parsed = [json.loads(r["efficiency"]) for r in rows if r["efficiency"]]
+            _dump(efficiency.report(parsed))
+        elif mode == "soak":
+            from . import validation5
+            validation5.soak(args.model, engine=args.engine,
+                             duration_s=args.duration, ctx=args.ctx)
+        elif mode == "compare":
+            from . import validation5
+            validation5.compare_static_adaptive(
+                args.model, engine=args.engine, ctx=args.ctx,
+                prompts=args.prompts, repeats=args.repeats)
+        elif mode == "report":
+            from . import validation5
+            validation5.report(args.limit)
+            for table in ("hardware_profiles", "thermal_metrics",
+                          "runtime_profiles"):
+                print(f"--- {table} ---")
+                for r in store.query(
+                        f"SELECT * FROM {table} ORDER BY id DESC LIMIT ?",
+                        (args.limit,)):
+                    print(json.dumps(r, ensure_ascii=False)[:240])
         return 0
 
     return 2

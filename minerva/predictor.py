@@ -9,19 +9,20 @@ import json
 import math
 import statistics
 
-from . import gguf, store
+from . import gguf, hardware, store
 
 FEATURE_NAMES = [
     "intercept", "model_mb", "params_b", "kv_mb", "ctx_k",
     "no_mmap", "flash_attn", "threads", "batch_k", "available_mb",
-    "engine_cli", "engine_ollama",
+    "engine_cli", "engine_ollama", "cores", "freq_khz", "thermal_hot",
 ]
 ENGINE_FLAGS = {"llama-server": (0.0, 0.0), "llama-cli": (1.0, 0.0),
                 "ollama": (0.0, 1.0)}
 
 
 def features(info: dict, cfg: dict, available_mb: float = 0.0,
-             engine: str = "llama-server") -> list[float]:
+             engine: str = "llama-server",
+             hw: dict | None = None) -> list[float]:
     kv = cfg.get("kv_dtype", "f16")
     if kv == "auto":
         kv = "f16"
@@ -38,6 +39,10 @@ def features(info: dict, cfg: dict, available_mb: float = 0.0,
         float(cfg.get("batch", 512)) / 1000.0,
         available_mb,
         *ENGINE_FLAGS.get(engine, (0.0, 0.0)),
+        float((hw or {}).get("cores", 0) or 0),
+        float((hw or {}).get("freq_mhz", 0) or 0) / 1000.0,
+        1.0 if str((hw or {}).get("thermal_status", "")).startswith(
+            ("thermal", "hot")) else 0.0,
     ]
 
 
@@ -111,7 +116,8 @@ def _predict_knn(model, x: list[float]) -> float:
 
 def load_samples() -> list[dict]:
     rows = store.query(
-        "SELECT model, config, engine, peak_rss_mb, min_available_mb FROM runs "
+        "SELECT model, config, engine, peak_rss_mb, min_available_mb, "
+        "cores, freq_mhz, thermal_status FROM runs "
         "WHERE ok=1 AND peak_rss_mb IS NOT NULL"
     )
     cache: dict[str, dict] = {}
@@ -125,10 +131,13 @@ def load_samples() -> list[dict]:
             except Exception:
                 continue
         engine = row.get("engine") or "llama-server"
+        hw = {"cores": row.get("cores") or 0,
+              "freq_mhz": row.get("freq_mhz") or 0,
+              "thermal_status": row.get("thermal_status") or ""}
         out.append({
             "model": path, "engine": engine,
             "x": features(cache[path], cfg,
-                          row.get("min_available_mb") or 0.0, engine),
+                          row.get("min_available_mb") or 0.0, engine, hw),
             "y": float(row["peak_rss_mb"]),
             "cfg": cfg,
         })
@@ -337,13 +346,15 @@ def analytic_peak(info: dict, cfg: dict,
 
 def predict_peak(info: dict, cfg: dict, available_mb: float = 0.0,
                  conservative: bool = True,
-                 engine: str = "llama-server") -> dict:
+                 engine: str = "llama-server",
+                 hw: dict | None = None) -> dict:
     fit = fit_final()
     if fit["model"] == "analytic":
         point = analytic_peak(info, cfg, engine)
     else:
-        point = (_predict_with(fit, features(info, cfg, available_mb, engine))
-                 + kv_delta_mb(info, cfg, fit["ref_ctx"]))
+        point = (_predict_with(
+            fit, features(info, cfg, available_mb, engine, hw))
+            + kv_delta_mb(info, cfg, fit["ref_ctx"]))
     value = point + fit["margin_mb"] if conservative else point
     return {
         "point_mb": round(point, 1),
@@ -352,3 +363,92 @@ def predict_peak(info: dict, cfg: dict, available_mb: float = 0.0,
         "model": fit["model"],
         "ref_ctx": fit["ref_ctx"],
     }
+
+
+# ---- throughput / latency prediction (5.0) -----------------------------
+
+_PERF_CACHE: dict = {}
+
+
+def load_perf_samples() -> list[dict]:
+    rows = store.query(
+        "SELECT model, config, engine, gen_tps, cores, freq_mhz, "
+        "thermal_status FROM runs "
+        "WHERE ok=1 AND gen_tps IS NOT NULL AND gen_tps > 0"
+    )
+    cache: dict[str, dict] = {}
+    out = []
+    for row in rows:
+        cfg = json.loads(row["config"])
+        path = cfg.get("model") or row["model"]
+        if path not in cache:
+            try:
+                cache[path] = gguf.analyze(path)
+            except Exception:
+                continue
+        engine = row.get("engine") or "llama-server"
+        hw = {"cores": row.get("cores") or 0,
+              "freq_mhz": row.get("freq_mhz") or 0,
+              "thermal_status": row.get("thermal_status") or ""}
+        out.append({
+            "model": path, "engine": engine,
+            "x": features(cache[path], cfg, 0.0, engine, hw),
+            "y": float(row["gen_tps"]),
+        })
+    return out
+
+
+def evaluate_performance() -> dict:
+    """Holdout evaluation for throughput prediction (tokens/sec)."""
+    data = load_perf_samples()
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for s in data:
+        groups.setdefault((s["model"], s["engine"]), []).append(s)
+    if len(groups) < 2:
+        return {"samples": len(data), "groups": len(groups),
+                "best": "insufficient_data", "aggregate": {}}
+    pairs: list[tuple[float, float]] = []
+    for held, test in groups.items():
+        train = [s for k, rows in groups.items() if k != held for s in rows]
+        if len(train) < 4:
+            continue
+        knn = _fit_knn([s["x"] for s in train], [s["y"] for s in train])
+        pairs.extend((_predict_knn(knn, s["x"]), s["y"]) for s in test)
+    if not pairs:
+        return {"samples": len(data), "groups": len(groups),
+                "best": "insufficient_data", "aggregate": {}}
+    metrics = _metrics(pairs)
+    if "perf" not in _PERF_CACHE:
+        _PERF_CACHE["perf"] = _fit_knn(
+            [s["x"] for s in data], [s["y"] for s in data]
+        )
+    result = {"samples": len(data), "groups": len(groups),
+              "best": "knn", "aggregate": metrics,
+              "target": "tokens/sec"}
+    store.save_validation("perf_predictor", "knn", "all", {}, result)
+    return result
+
+
+def predict_performance(info: dict, cfg: dict, *,
+                        engine: str = "llama-server",
+                        hw: dict | None = None) -> dict:
+    """Predict tokens/sec and per-token latency from real measurements."""
+    if "perf" not in _PERF_CACHE:
+        data = load_perf_samples()
+        if not data:
+            return {"tps": None, "ms_per_token": None, "samples": 0}
+        _PERF_CACHE["perf"] = _fit_knn(
+            [s["x"] for s in data], [s["y"] for s in data]
+        )
+    hw = hw or hardware.snapshot()
+    freq = hw.get("freq_mean_mhz") or hw.get("freq_mhz") or 0
+    hw["freq_mhz"] = freq if isinstance(freq, (int, float)) else 0
+    tps = _predict_knn(
+        _PERF_CACHE["perf"], features(info, cfg, 0.0, engine, hw)
+    )
+    return {
+        "tps": round(tps, 2),
+        "ms_per_token": round(1000 / max(0.001, tps), 2),
+        "samples": len(load_perf_samples()),
+    }
+

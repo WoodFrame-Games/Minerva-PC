@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-from . import gguf, monitor, predictor, store
+from . import gguf, hardware, monitor, predictor, store
 
 
 class BudgetManager:
@@ -34,9 +34,13 @@ class BudgetManager:
                    * self.safety - self.extra_margin)
 
     def predict(self, cfg: dict, conservative: bool = True) -> dict:
+        hw = hardware.snapshot()
+        freq = hw.get("freq_mean_mhz") or 0
+        hw["freq_mhz"] = freq if isinstance(freq, (int, float)) else 0
+        hw["thermal_status"] = "normal"
         return predictor.predict_peak(
             self.info, cfg, self.snapshot["available_mb"], conservative,
-            self.engine,
+            self.engine, hw,
         )
 
     def assess(self, cfg: dict) -> dict:

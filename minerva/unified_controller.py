@@ -5,9 +5,11 @@ default `llama-server` engine.
 """
 from __future__ import annotations
 
+import statistics
 import time
 
-from . import budget, engines, model_catalog, monitor, quality, store
+from . import (budget, cpu_manager, efficiency, engines, gguf, model_catalog,
+               monitor, quality, store, thermal)
 from .controller import AdaptiveController
 
 
@@ -26,6 +28,8 @@ class UnifiedController(AdaptiveController):
             )
         self.engine_name = engine
         self.adapter = engines.get(engine)
+        self.cpu = cpu_manager.CpuManager()
+        self.thermal_tracker = thermal.ThermalTracker()
         self.budget = budget.BudgetManager(
             self.info, reserve_mb=reserve_mb, safety=safety, engine=engine
         )
@@ -52,11 +56,86 @@ class UnifiedController(AdaptiveController):
             self.monitor = None
         self.adapter.stop()
 
+    def _thread_samples(self) -> dict:
+        rows = store.query(
+            "SELECT config, gen_tps FROM runs "
+            "WHERE engine=? AND model=? AND ok=1 AND gen_tps IS NOT NULL",
+            (self.engine_name, self.model),
+        )
+        import json
+        samples: dict[int, list[float]] = {}
+        for row in rows:
+            try:
+                cfg = json.loads(row["config"])
+            except Exception:
+                continue
+            threads = cfg.get("threads")
+            if threads:
+                samples.setdefault(int(threads), []).append(float(row["gen_tps"]))
+        return {k: statistics.median(v) for k, v in samples.items()}
+
+    def _adapt_runtime(self, hw: dict, metrics: dict) -> None:
+        """Re-tune threads/batch between requests and restart only if needed."""
+        from . import hardware
+        snap = hardware.snapshot()
+        status = self.thermal_tracker.observe(
+            metrics.get("tps"),
+            cpu_pct=(self.monitor.summary().get("process_cpu_pct", 0)
+                     if self.monitor else 0.0),
+            available_mb=hw.get("available_mb", 0),
+            mem_budget_mb=hw.get("budget_mb", 0),
+            freq_mhz=snap.get("freq_mean_mhz"),
+            temp_c=(snap.get("thermal_c") or [None])[0],
+        )
+        rec = self.cpu.recommend_threads(
+            self.engine_name, samples=self._thread_samples()
+        )
+        threads = rec["threads"]
+        if status["status"].startswith(("thermal", "cpu_contention")):
+            threads = max(2, threads - 1)
+        if snap.get("core_count", threads) < threads:
+            threads = max(1, snap["core_count"] - 1)
+        kv_mb = gguf.kv_mb(
+            self.info, int(self.config.get("ctx", 1024)),
+            self.config.get("kv_dtype", "f16"),
+        )
+        batch = self.cpu.recommend_batch(
+            int(self.config.get("ctx", 1024)), kv_mb=kv_mb,
+            available_mb=hw.get("available_mb", 0),
+        )
+        desired = dict(self.config)
+        changed = (
+            desired.get("threads") != threads
+            or desired.get("batch") != batch["batch"]
+            or desired.get("ubatch") != batch["ubatch"]
+        )
+        if changed:
+            desired.update({
+                "threads": threads, "threads_batch": threads,
+                "batch": batch["batch"], "ubatch": batch["ubatch"],
+            })
+        assessment = self.budget.assess(desired)
+        risky = assessment["level"] == "danger"
+        if not changed and not risky:
+            return
+        if (self.restarts >= self.max_restarts
+                or self.total_restarts >= self.max_session_restarts):
+            self._can_restart()
+            return
+        self._event("warn",
+                    f"runtime adaptation: {status['status']}, "
+                    f"threads={threads}, batch={batch['batch']}")
+        self._stop()
+        self.config = desired
+        self._bump_restart("runtime adaptation")
+        self._start()
+
     def generate(self, prompt: str, n_predict: int = 32,
                  stream: bool = True) -> dict:
         started = time.monotonic()
         avail_before = monitor.monitor_command()["available_mb"]
         errors = 0
+        hw = self._hardware_context()
         self.restarts = 0  # per-request budget; total_restarts keeps history
         if not self.preflight():
             metrics = {
@@ -67,7 +146,7 @@ class UnifiedController(AdaptiveController):
                     "conservative_mb"],
             }
             store.save_metrics3(self.session, self.model, self.config, metrics,
-                                self.engine_name)
+                                self.engine_name, hardware=hw)
             return {"ok": False, "error": "unsafe configuration",
                     "prompt": prompt, "engine": self.engine_name}
 
@@ -97,8 +176,15 @@ class UnifiedController(AdaptiveController):
                     "quality": q, "predicted_mb": pred, "actual_mb": rss,
                     "elapsed_s": round(time.monotonic() - started, 2),
                 }
+                hw["efficiency"] = efficiency.analyze(
+                    metrics,
+                    cpu_pct=(self.monitor.summary().get("process_cpu_pct", 0)
+                             if self.monitor else 0.0),
+                    thermal_status=thermal.read()["status"],
+                    n_predict=n_predict,
+                )
                 store.save_metrics3(self.session, self.model, self.config,
-                                    metrics, self.engine_name)
+                                    metrics, self.engine_name, hardware=hw)
                 store.save_cross_run(self.engine_name, self.model,
                                      self.config, metrics)
                 result = dict(r)
@@ -125,10 +211,10 @@ class UnifiedController(AdaptiveController):
         if pending is not None:
             # Post-request adaptation must never cause the request to run twice.
             try:
-                self._restart_if_needed("post-request check")
+                self._adapt_runtime(hw, pending["metrics"])
             except Exception as exc:
                 self._event("error",
-                            f"post-request restart check failed: {exc}")
+                            f"post-request runtime adaptation failed: {exc}")
             return pending
 
         metrics = {
@@ -138,7 +224,7 @@ class UnifiedController(AdaptiveController):
             "predicted_mb": self.budget.predict(self.config)["conservative_mb"],
         }
         store.save_metrics3(self.session, self.model, self.config, metrics,
-                            self.engine_name)
+                            self.engine_name, hardware=hw)
         store.save_cross_run(self.engine_name, self.model, self.config, metrics)
         return {"ok": False, "error": last_error, "prompt": prompt,
                 "engine": self.engine_name, "restarts": self.restarts}

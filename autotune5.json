@@ -1,0 +1,107 @@
+[MINERVA/warn] runtime adaptation: stable, threads=4, batch=128
+[MINERVA/warn] runtime adaptation: restart 1/1 (session 1/2)
+[autotune] t=2 b=128 ub=32: ok=True tps=74.48 rss=183.3 q=1.0
+[MINERVA/warn] runtime adaptation: stable, threads=4, batch=128
+[MINERVA/warn] runtime adaptation: restart 1/1 (session 1/2)
+[autotune] t=2 b=256 ub=64: ok=True tps=82.28 rss=183.1 q=1.0
+[MINERVA/warn] runtime adaptation: stable, threads=4, batch=128
+[MINERVA/warn] runtime adaptation: restart 1/1 (session 1/2)
+[autotune] t=2 b=512 ub=128: ok=True tps=89.5 rss=183.1 q=1.0
+[MINERVA/warn] runtime adaptation: stable, threads=4, batch=128
+[MINERVA/warn] runtime adaptation: restart 1/1 (session 1/2)
+[autotune] t=4 b=128 ub=32: ok=True tps=82.3 rss=183.1 q=1.0
+[MINERVA/warn] runtime adaptation: stable, threads=4, batch=128
+[MINERVA/warn] runtime adaptation: restart 1/1 (session 1/2)
+[autotune] t=4 b=256 ub=64: ok=True tps=81.27 rss=183.4 q=1.0
+[MINERVA/warn] runtime adaptation: stable, threads=4, batch=128
+[MINERVA/warn] runtime adaptation: restart 1/1 (session 1/2)
+[autotune] t=4 b=512 ub=128: ok=True tps=104.09 rss=183.4 q=1.0
+{
+  "best": {
+    "threads": 4,
+    "threads_batch": 4,
+    "batch": 512,
+    "ubatch": 128,
+    "ok": true,
+    "tps": 104.09,
+    "rss_mb": 183.4,
+    "quality": 1.0,
+    "predicted_mb": 694.9,
+    "ctx": 512
+  },
+  "results": [
+    {
+      "threads": 2,
+      "threads_batch": 2,
+      "batch": 128,
+      "ubatch": 32,
+      "ok": true,
+      "tps": 74.48,
+      "rss_mb": 183.3,
+      "quality": 1.0,
+      "predicted_mb": 723.2,
+      "ctx": 512
+    },
+    {
+      "threads": 2,
+      "threads_batch": 2,
+      "batch": 256,
+      "ubatch": 64,
+      "ok": true,
+      "tps": 82.28,
+      "rss_mb": 183.1,
+      "quality": 1.0,
+      "predicted_mb": 714.1,
+      "ctx": 512
+    },
+    {
+      "threads": 2,
+      "threads_batch": 2,
+      "batch": 512,
+      "ubatch": 128,
+      "ok": true,
+      "tps": 89.5,
+      "rss_mb": 183.1,
+      "quality": 1.0,
+      "predicted_mb": 694.9,
+      "ctx": 512
+    },
+    {
+      "threads": 4,
+      "threads_batch": 4,
+      "batch": 128,
+      "ubatch": 32,
+      "ok": true,
+      "tps": 82.3,
+      "rss_mb": 183.1,
+      "quality": 1.0,
+      "predicted_mb": 824.9,
+      "ctx": 512
+    },
+    {
+      "threads": 4,
+      "threads_batch": 4,
+      "batch": 256,
+      "ubatch": 64,
+      "ok": true,
+      "tps": 81.27,
+      "rss_mb": 183.4,
+      "quality": 1.0,
+      "predicted_mb": 696.7,
+      "ctx": 512
+    },
+    {
+      "threads": 4,
+      "threads_batch": 4,
+      "batch": 512,
+      "ubatch": 128,
+      "ok": true,
+      "tps": 104.09,
+      "rss_mb": 183.4,
+      "quality": 1.0,
+      "predicted_mb": 694.9,
+      "ctx": 512
+    }
+  ],
+  "samples": 6
+}
