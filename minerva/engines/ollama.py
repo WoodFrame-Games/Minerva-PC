@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from .. import config
 from .base import EngineAdapter
 
 
@@ -54,7 +55,7 @@ class OllamaAdapter(EngineAdapter):
         model = config["model"]
         self._ctx = int(config.get("ctx", 2048) or 2048)
         self.model_tag = "minerva-" + Path(model).stem
-        modelfile = Path.home() / "minerva" / "Modelfile"
+        modelfile = config.HOME / "Modelfile"
         modelfile.write_text(f"FROM {model}\n", encoding="utf-8")
         created = subprocess.run(
             [self.binary, "create", self.model_tag, "-f", str(modelfile)],

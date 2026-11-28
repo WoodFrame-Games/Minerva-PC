@@ -81,6 +81,18 @@ delta = -0.0182 -> quality_regression=true -> active=false
 | routed | 0.000 | 0.667 | 8.83 s | 488.1 МБ | 0.667 | 2 |
 | cascade | 0.333 | 0.667 | 5.14 s | — | 0.0 | 1 |
 
+Воспроизведение именно короткого прогона (обычный `v7 compare` делает 15 запросов):
+
+```bash
+python3 - <<'PY'
+from minerva import validation7
+validation7.OBJECTIVE = validation7.OBJECTIVE[:3]
+validation7.HEURISTIC = validation7.HEURISTIC[:3]
+validation7.UNFAMILIAR = []
+validation7.compare()
+PY
+```
+
 Интерпретация: даже после исправления scoring объективная точность низкая —
 модели 0.6–1.5B часто не выдают точное число, а при низком MemAvailable
 fallback ухудшает результат. Cascade даёт лучший objective score и не делает

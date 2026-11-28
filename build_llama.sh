@@ -11,14 +11,22 @@ if [ ! -d llama.cpp/.git ]; then
   git clone --depth 1 https://github.com/ggml-org/llama.cpp.git llama.cpp
 fi
 
-# Pin the third-party source instead of tracking upstream HEAD.
-git -C llama.cpp fetch --depth 1 origin "$PIN"
-git -C llama.cpp reset --hard "$PIN"
+# Pin the third-party source without destroying local edits.
+if [ "$(git -C llama.cpp rev-parse HEAD)" != "$PIN" ]; then
+  git -C llama.cpp fetch --depth 1 origin "$PIN"
+  git -C llama.cpp checkout "$PIN"
+fi
 
 # Local-only patch: avoid bionic static-destructor segfault on exit.
 PATCH_FILE="$MINERVA_HOME/patches/llama_cli_exit.patch"
-if git -C llama.cpp apply --check "$PATCH_FILE" 2>/dev/null; then
+if grep -q '_exit(rc)' llama.cpp/tools/cli/main.cpp; then
+  echo "PATCH_OK (already applied)"
+elif git -C llama.cpp apply --check "$PATCH_FILE"; then
   git -C llama.cpp apply "$PATCH_FILE"
+  echo "PATCH_OK (applied)"
+else
+  echo "FATAL: local patch does not apply - refusing to build unpatched tree" >&2
+  exit 1
 fi
 
 CFLAGS_ARM="-march=armv8.2-a+fp16+dotprod"

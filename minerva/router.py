@@ -6,14 +6,7 @@ from pathlib import Path
 from . import (memory_scheduler, model_catalog, model_registry, query_analyzer,
                store, task_matcher)
 
-# Rough capability tier; real measurements override this when available.
-CAPABILITY = {
-    "TinyStories-3m": 0.05, "SmolLM2-135M": 0.2, "Qwen3-0.6B": 0.45,
-    "Qwen2.5-0.5B": 0.45, "Llama-3.2-1B": 0.6, "gemma-3-1b": 0.65,
-    "Qwen2.5-1.5B": 0.85, "Qwen3-1.7B": 0.9,
-}
-
-
+# Capability is derived from GGUF metadata, never from filename strings.
 class ModelRouter:
     def __init__(self, *, strategy: str = "balanced"):
         self.catalog = model_registry.discover(save=False)
@@ -22,12 +15,12 @@ class ModelRouter:
 
     @staticmethod
     def _capability(desc: dict) -> float:
-        name = Path(desc["path"]).name
-        for key, value in CAPABILITY.items():
-            if key.lower() in name.lower():
-                return value
-        params = desc.get("params_b") or 0.0
-        return min(1.0, params / 2.0)
+        params = float(desc.get("params_b") or 0.0)
+        base = min(1.0, params / 2.0)
+        arch = str(desc.get("architecture", "")).lower()
+        # Small architecture-specific adjustment, metadata-based only.
+        bonus = 0.05 if arch in ("qwen2", "qwen3", "llama", "gemma3") else 0.0
+        return min(1.0, base + bonus)
 
     def candidates(self, analysis: dict, *, engine: str = "llama-server",
                    exclude: list[str] | None = None) -> list[dict]:

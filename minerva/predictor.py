@@ -21,6 +21,13 @@ ENGINE_FLAGS = {"llama-server": (0.0, 0.0), "llama-cli": (1.0, 0.0),
                 "ollama": (0.0, 1.0)}
 
 
+def _kv_mb_effective(info: dict, ctx: int, dtype: str) -> float:
+    """Sliding-window attention needs KV only for the window, not full ctx."""
+    window = int(info.get("sliding_window", 0) or 0)
+    effective = min(int(ctx), window) if window > 0 else int(ctx)
+    return gguf.kv_mb(info, effective, dtype)
+
+
 def features(info: dict, cfg: dict, available_mb: float = 0.0,
              engine: str = "llama-server",
              hw: dict | None = None) -> list[float]:
@@ -32,7 +39,7 @@ def features(info: dict, cfg: dict, available_mb: float = 0.0,
         1.0,
         info["size_mb"],
         info.get("params_b", 0.0),
-        gguf.kv_mb(info, ctx, kv),
+        _kv_mb_effective(info, ctx, kv),
         ctx / 1000.0,
         1.0 if not cfg.get("mmap", True) else 0.0,
         1.0 if cfg.get("flash_attn") else 0.0,
@@ -324,7 +331,8 @@ def kv_delta_mb(info: dict, cfg: dict, ref_ctx: int) -> float:
     if kv == "auto":
         kv = "f16"
     ctx = int(cfg.get("ctx", 2048) or 2048)
-    return gguf.kv_mb(info, ctx, kv) - gguf.kv_mb(info, ref_ctx, kv)
+    return (_kv_mb_effective(info, ctx, kv)
+            - _kv_mb_effective(info, ref_ctx, kv))
 
 
 ENGINE_OVERHEAD_MB = {"llama-server": 48.0, "llama-cli": 0.0, "ollama": 200.0}
@@ -338,7 +346,9 @@ def analytic_peak(info: dict, cfg: dict,
     if kv == "auto":
         kv = "f16"
     base = planner.estimate_rss_mb(
-        info, int(cfg.get("ctx", 2048) or 2048), kv,
+        info, min(int(cfg.get("ctx", 2048) or 2048),
+                  int(info.get("sliding_window", 0) or 10**9)),
+        kv,
         planner.COMPUTE_OVERHEAD_MB + ENGINE_OVERHEAD_MB.get(engine, 0.0),
     )
     # With file-backed mmap llama.cpp keeps both the mapping and the weight
@@ -365,8 +375,8 @@ def predict_peak(info: dict, cfg: dict, available_mb: float = 0.0,
             + kv_delta_mb(info, cfg, fit["ref_ctx"]))
         # Physical floor: weights + KV + minimal buffers. Never claim that a
         # model can fit in less memory than its own tensors require.
-        kv = gguf.kv_mb(info, int(cfg.get("ctx", 2048) or 2048),
-                        cfg.get("kv_dtype", "f16"))
+        kv = _kv_mb_effective(info, int(cfg.get("ctx", 2048) or 2048),
+                              cfg.get("kv_dtype", "f16"))
         floor = info["size_mb"] + kv + 32.0
         point = max(statistical, floor)
     value = point + fit["margin_mb"] if conservative else point

@@ -39,6 +39,21 @@ class QualityTests(unittest.TestCase):
     def test_short_word_boundary(self):
         self.assertFalse(quality._has_token("catfish", "cat"))
 
+    def test_no_prefix_false_positives(self):
+        self.assertFalse(quality._has_token("медведи", "мед"))
+        self.assertFalse(quality._has_token("водород", "вод"))
+        self.assertFalse(quality._has_token("eighteen", "eight"))
+
+    def test_numbers_full_value(self):
+        for wrong in ("4.5", "-4", "42"):
+            self.assertFalse(quality._has_token(wrong, "4"))
+        self.assertTrue(quality._has_token("The answer is 4.", "4"))
+
+    def test_expression_precedence(self):
+        p = "What is 2+3*4? Answer with just the number."
+        self.assertEqual(quality.score_pair(p, "14"), 1.0)
+        self.assertEqual(quality.score_pair(p, "5"), 0.0)
+
     def test_unknown_is_none(self):
         self.assertIsNone(quality.score_pair("random unknown question", "hi"))
 
@@ -62,8 +77,14 @@ class AnalyzerTests(unittest.TestCase):
         self.assertEqual(a["task_type"], "coding")
 
     def test_translate_russian(self):
-        a = query_analyzer.analyze("Переведи hello на русский", save=False)
-        self.assertEqual(a["task_type"], "translation")
+        for text in ("Переведи hello на русский",
+                     "Сделай перевод на английский"):
+            self.assertEqual(query_analyzer.analyze(text, save=False)["task_type"],
+                             "translation", text)
+
+    def test_decided_to_buy_not_reasoning(self):
+        a = query_analyzer.analyze("Я решил купить собаку", save=False)
+        self.assertNotEqual(a["task_type"], "reasoning")
 
     def test_fix_alone_not_coding(self):
         a = query_analyzer.analyze("fix this (please)", save=False)
@@ -157,6 +178,23 @@ class PredictorTests(IsolatedDB):
         p = predictor.predict_peak(info, {"ctx": 512, "kv_dtype": "f16",
                                           "mmap": False})
         self.assertNotEqual(p["model"], "analytic")
+        self.assertGreaterEqual(p["point_mb"], 152.0)
+
+    def test_floor_is_enforced(self):
+        # Force the statistical model to predict an absurdly small value;
+        # the physical floor must still win.
+        from unittest.mock import patch
+        predictor._CACHE["fit"] = {
+            "model": "knn", "ref_ctx": 2048, "margin_mb": 10.0,
+            "samples": 10, "max_model_mb": 200.0,
+        }
+        info = {"size_mb": 120.0, "params_b": 0.12, "layers": 4,
+                "kv_heads": 2, "head_dim": 64,
+                "kv_per_token_bytes_f16": 1024,
+                "kv_per_token_bytes_q8_0": 512}
+        with patch.object(predictor, "_predict_with", return_value=1.0):
+            p = predictor.predict_peak(info, {"ctx": 512, "kv_dtype": "f16",
+                                              "mmap": False})
         self.assertGreaterEqual(p["point_mb"], 152.0)
 
 

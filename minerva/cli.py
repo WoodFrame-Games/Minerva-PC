@@ -201,12 +201,15 @@ def main(argv: list[str] | None = None) -> int:
             result = runner.run(cfg, args.prompt, bin_path=bin_path,
                                 n_predict=args.n)
         print(result.get("answer") or result.get("content") or "")
-        print(f"[metrics] gen={result['gen_tps']} t/s "
-              f"peak_rss={result['peak_rss_mb']} MB "
-              f"elapsed={result['elapsed_s']} s", file=sys.stderr)
-        if result["ok"]:
+        if result.get("ok"):
+            print(f"[metrics] gen={result.get('gen_tps')} t/s "
+                  f"peak_rss={result.get('peak_rss_mb')} MB "
+                  f"elapsed={result.get('elapsed_s')} s", file=sys.stderr)
             store.save_run(result)
-        return 0 if result["ok"] else 1
+        else:
+            print(f"[error] {result.get('error') or 'engine failed'}",
+                  file=sys.stderr)
+        return 0 if result.get("ok") else 1
 
     if cmd == "bench":
         mode = args.mode

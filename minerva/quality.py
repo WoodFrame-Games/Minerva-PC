@@ -19,23 +19,50 @@ CASES: list[tuple[str, list[str]]] = [
 ]
 
 
-def _has_token(text: str, keyword: str) -> bool:
-    """Match numeric answers exactly, and word stems with inflections.
+RU_ENDINGS = (
+    "а", "о", "е", "и", "ы", "у", "й", "ь", "я", "ю",
+    "ой", "ем", "ому", "ого", "ая", "ое", "ые", "ами", "ями",
+)
+EN_ENDINGS = ("s", "es", "ed", "ing", "tion", "sion", "ment", "ly")
 
-    '4' must not match '42'; 'москв' must match 'Москва'; 'вод' must match
-    'вода'; 'scatter' must match 'scattering'. Short words (<4 chars) keep
-    strict boundaries so 'cat' does not match 'catfish'.
+
+def _has_token(text: str, keyword: str) -> bool:
+    """Boundary-aware matching with a *whitelist* of real inflections.
+
+    Numeric answers are compared by value ('4.5' and '-4' are not '4').
+    Cyrillic stems accept only common endings, so 'вод' matches 'вода' but
+    not 'водород'; English stems accept only -s/-ing/-ed/etc, so 'eight'
+    does not match 'eighteen' but 'scatter' matches 'scattering'.
     """
-    text = (text or "").lower()
-    token = keyword.strip().lower()
+    text = (text or "").lower().replace("ё", "е")
+    token = keyword.strip().lower().replace("ё", "е")
     if not token:
         return False
-    if token.replace(".", "", 1).isdigit():
-        pattern = r"(?<!\d)" + re.escape(token) + r"(?!\d)"
-    elif len(token) < 4 and not any("\u0400" <= c <= "\u04ff" for c in token):
-        pattern = r"(?<!\w)" + re.escape(token) + r"(?!\w)"
+
+    # Numeric: compare parsed values, not substrings.
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", token):
+        want = float(token)
+        for found in re.findall(r"-?\d+(?:\.\d+)?", text):
+            try:
+                if abs(float(found) - want) < 1e-9:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    cyrillic = any("\u0400" <= c <= "\u04ff" for c in token)
+    if cyrillic:
+        endings = RU_ENDINGS
+    elif len(token) < 4:
+        endings = ()
     else:
-        pattern = r"(?<!\w)" + re.escape(token) + r"\w*"
+        endings = EN_ENDINGS
+    if endings:
+        alternation = "|".join(re.escape(e) for e in sorted(
+            endings, key=len, reverse=True))
+        pattern = r"(?<!\w)" + re.escape(token) + r"(?:" + alternation + r")?(?!\w)"
+    else:
+        pattern = r"(?<!\w)" + re.escape(token) + r"(?!\w)"
     return bool(re.search(pattern, text))
 
 
@@ -48,8 +75,40 @@ def score_answer(answer: str) -> tuple[float, list[bool]]:
 
 
 _ARITH = re.compile(
-    r"what is\s+(-?\d+)\s*([+\-*/])\s*(-?\d+)", re.IGNORECASE
+    r"what is\s+([0-9+\-*/().\s]+?)(?:\?|\banswer\b|$)", re.IGNORECASE
 )
+import ast as _ast
+
+
+def _safe_expr(expr: str) -> float | None:
+    """Evaluate a simple arithmetic expression without eval()."""
+    expr = expr.strip()
+    if not expr or any(c not in "0123456789+-*/(). " for c in expr):
+        return None
+    try:
+        node = _ast.parse(expr, mode="eval").body
+    except SyntaxError:
+        return None
+
+    def walk(n):
+        if isinstance(n, _ast.Constant) and isinstance(n.value, (int, float)):
+            return float(n.value)
+        if isinstance(n, _ast.UnaryOp) and isinstance(n.op, (_ast.UAdd, _ast.USub)):
+            v = walk(n.operand)
+            if v is None:
+                return None
+            return v if isinstance(n.op, _ast.UAdd) else -v
+        if isinstance(n, _ast.BinOp) and isinstance(
+                n.op, (_ast.Add, _ast.Sub, _ast.Mult, _ast.Div)):
+            a, b = walk(n.left), walk(n.right)
+            if a is None or b is None:
+                return None
+            return {_ast.Add: a + b, _ast.Sub: a - b,
+                    _ast.Mult: a * b,
+                    _ast.Div: (a / b if b else None)}[type(n.op)]
+        return None
+
+    return walk(node)
 
 
 def score_pair(prompt: str, answer: str) -> float | None:
@@ -64,11 +123,9 @@ def score_pair(prompt: str, answer: str) -> float | None:
             return float(any(_has_token(text, k) for k in keywords))
     m = _ARITH.search(prompt or "")
     if m:
-        a, op, b = int(m.group(1)), m.group(2), int(m.group(3))
-        value = {"+": a + b, "-": a - b, "*": a * b,
-                 "/": a / b if b else None}[op]
+        value = _safe_expr(m.group(1))
         if value is not None:
-            token = str(int(value)) if float(value).is_integer() else str(value)
+            token = str(int(value)) if value.is_integer() else str(value)
             return float(_has_token(text, token))
     return None
 

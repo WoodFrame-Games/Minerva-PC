@@ -111,7 +111,7 @@ def tools() -> dict:
 
 def llama_bin(name: str = "llama-cli") -> str:
     """Prefer the locally built ARM64 binary over the Termux package one."""
-    built = Path(config.claude_bin(name))
+    built = Path(config.llama_bin(name))
     if built.is_file() and os.access(built, os.X_OK):
         return str(built)
     return shutil.which(name) or name

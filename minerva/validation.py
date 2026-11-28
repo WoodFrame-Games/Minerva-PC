@@ -16,9 +16,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import gguf, planner, probe as device, quality, runner, server_runner, store
+from . import config, gguf, planner, probe as device, quality, runner, server_runner, store
 
-DEFAULT_MODEL = str(Path.home() / "models" / "qwen2.5-1.5b-instruct-Q4_K_M.gguf")
+DEFAULT_MODEL = str(config.MODELS_DIR / "qwen2.5-1.5b-instruct-Q4_K_M.gguf")
 
 
 def _med(values: list[float]) -> float:
@@ -94,11 +94,11 @@ def models_sweep(models: list[str] | None = None, *, ctx: int = 1024,
                  repeats: int = 5, prompts: int = 3) -> dict:
     """7: multiple GGUF models under identical context, warm server."""
     models = models or [
-        str(Path.home() / "models" / "qwen2.5-1.5b-instruct-q2_k.gguf"),
-        str(Path.home() / "models" / "qwen2.5-1.5b-instruct-Q4_K_M.gguf"),
-        str(Path.home() / "models" / "qwen2.5-1.5b-instruct-q5_k_m.gguf"),
-        str(Path.home() / "models" / "qwen2.5-1.5b-instruct-q8_0.gguf"),
-        str(Path.home() / "models" / "SmolLM2-135M-Instruct-Q4_K_M.gguf"),
+        str(config.MODELS_DIR / "qwen2.5-1.5b-instruct-q2_k.gguf"),
+        str(config.MODELS_DIR / "qwen2.5-1.5b-instruct-Q4_K_M.gguf"),
+        str(config.MODELS_DIR / "qwen2.5-1.5b-instruct-q5_k_m.gguf"),
+        str(config.MODELS_DIR / "qwen2.5-1.5b-instruct-q8_0.gguf"),
+        str(config.MODELS_DIR / "SmolLM2-135M-Instruct-Q4_K_M.gguf"),
     ]
     mem = device.memory_snapshot()
     cpu = device.cpu_info()
@@ -142,7 +142,7 @@ def models_sweep(models: list[str] | None = None, *, ctx: int = 1024,
 def quality_sweep(model: str | None = None, n: int = 200, repeats: int = 5,
                   n_predict: int = 12, ctx: int = 1024) -> dict:
     """2/3/5/6: 100-300 tests, repeats, TTFT, cold vs warm."""
-    model = model or str(Path.home() / "models" / "SmolLM2-135M-Instruct-Q4_K_M.gguf")
+    model = model or str(config.MODELS_DIR / "SmolLM2-135M-Instruct-Q4_K_M.gguf")
     info = gguf.analyze(model)
     mem = device.memory_snapshot()
     cpu = device.cpu_info()
@@ -220,7 +220,7 @@ def timings_detail(model: str = DEFAULT_MODEL, *, repeats: int = 5,
 def soak(model: str | None = None, *, duration_s: int = 120,
          ctx: int = 1024) -> dict:
     """8: long-run stability, RSS growth and crash check."""
-    model = model or str(Path.home() / "models" / "SmolLM2-135M-Instruct-Q4_K_M.gguf")
+    model = model or str(config.MODELS_DIR / "SmolLM2-135M-Instruct-Q4_K_M.gguf")
     info = gguf.analyze(model)
     mem = device.memory_snapshot()
     cpu = device.cpu_info()
