@@ -75,6 +75,46 @@ def init_db() -> None:
                 config TEXT NOT NULL,
                 metrics TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS lifecycle_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                model TEXT NOT NULL,
+                from_state TEXT NOT NULL,
+                to_state TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                detail TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS model_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                model TEXT NOT NULL,
+                engine TEXT NOT NULL,
+                action TEXT NOT NULL,
+                load_s REAL,
+                rss_mb REAL,
+                tps REAL,
+                quality REAL
+            );
+            CREATE TABLE IF NOT EXISTS memory_schedule (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                plan TEXT NOT NULL,
+                decision TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS model_registry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                path TEXT NOT NULL,
+                format TEXT NOT NULL,
+                architecture TEXT,
+                quant TEXT,
+                size_mb REAL,
+                params_b REAL,
+                kv_heads INTEGER,
+                head_dim INTEGER,
+                context_length INTEGER,
+                engines TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS hardware_profiles (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts TEXT NOT NULL,
@@ -163,6 +203,65 @@ def init_db() -> None:
                         con.execute(
                             f"ALTER TABLE {table} ADD COLUMN {col} {decl}"
                         )
+
+
+def save_lifecycle(model: str, from_state: str, to_state: str,
+                   reason: str, detail: dict | None = None) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            "INSERT INTO lifecycle_events(ts, model, from_state, to_state, "
+            "reason, detail) VALUES (?,?,?,?,?,?)",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             model, from_state, to_state, reason,
+             json.dumps(detail or {}, ensure_ascii=False)),
+        )
+        return cur.lastrowid
+
+
+def save_usage(model: str, engine: str, action: str,
+               load_s: float | None = None, rss_mb: float | None = None,
+               tps: float | None = None, quality: float | None = None) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            "INSERT INTO model_usage(ts, model, engine, action, load_s, "
+            "rss_mb, tps, quality) VALUES (?,?,?,?,?,?,?,?)",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             model, engine, action, load_s, rss_mb, tps, quality),
+        )
+        return cur.lastrowid
+
+
+def save_schedule(plan: dict, decision: dict) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            "INSERT INTO memory_schedule(ts, plan, decision) VALUES (?,?,?)",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             json.dumps(plan, ensure_ascii=False),
+             json.dumps(decision, ensure_ascii=False)),
+        )
+        return cur.lastrowid
+
+
+def save_model_registry(desc: dict) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            """INSERT INTO model_registry
+               (ts, path, format, architecture, quant, size_mb, params_b,
+                kv_heads, head_dim, context_length, engines)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             desc["path"], desc.get("format", "unknown"),
+             desc.get("architecture"), desc.get("quant"),
+             desc.get("size_mb"), desc.get("params_b"),
+             desc.get("kv_heads"), desc.get("head_dim"),
+             desc.get("context_length"),
+             json.dumps(desc.get("compatible_engines", []))),
+        )
+        return cur.lastrowid
 
 
 def save_hardware_profile(data: dict) -> int:

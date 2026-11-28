@@ -116,6 +116,22 @@ def build_parser() -> argparse.ArgumentParser:
     v5.add_argument("--trials", type=int, default=12)
     v5.add_argument("--duration", type=int, default=600)
     v5.add_argument("--limit", type=int, default=40)
+
+    v6 = sub.add_parser("v6", help="MINERVA 6.0 model lifecycle")
+    v6.add_argument("mode", choices=["models", "status", "load", "unload",
+                                     "run", "switch", "schedule", "shared",
+                                     "validate", "eviction", "soak",
+                                     "report"])
+    v6.add_argument("--model", default=DEFAULT_MODEL)
+    v6.add_argument("--models", nargs="*")
+    v6.add_argument("--engine", default="llama-server")
+    v6.add_argument("-p", "--prompt", default="What is 2+2? Answer briefly.")
+    v6.add_argument("--ctx", type=int, default=512)
+    v6.add_argument("--n", type=int, default=16)
+    v6.add_argument("--strategy", choices=["lru", "usage", "memory"],
+                    default="lru")
+    v6.add_argument("--duration", type=int, default=300)
+    v6.add_argument("--limit", type=int, default=40)
     return p
 
 
@@ -382,6 +398,66 @@ def main(argv: list[str] | None = None) -> int:
                         f"SELECT * FROM {table} ORDER BY id DESC LIMIT ?",
                         (args.limit,)):
                     print(json.dumps(r, ensure_ascii=False)[:240])
+        return 0
+
+    if cmd == "v6":
+        from . import (lifecycle, memory_scheduler, model_catalog,
+                       model_registry, task_scheduler)
+        mode = args.mode
+        manager = lifecycle.LifecycleManager(strategy=args.strategy)
+        if mode == "models":
+            _dump(model_registry.list_models())
+        elif mode == "status":
+            _dump(manager.status())
+        elif mode == "load":
+            h = manager.load(args.model, engine=args.engine, ctx=args.ctx)
+            _dump({"model": h.path, "state": h.state,
+                   "load_s": h.load_s, "rss_mb": h.rss_mb})
+        elif mode == "unload":
+            ok = manager.unload(args.model, reason="cli")
+            _dump({"model": args.model, "unloaded": ok,
+                   "status": manager.status()})
+        elif mode == "run":
+            r = manager.generate(args.model, args.prompt, n_predict=args.n,
+                                 engine=args.engine, ctx=args.ctx)
+            print(r.get("content") or r.get("answer") or r.get("error"))
+            _dump(manager.status())
+            manager.close_all()
+            return 0 if r.get("ok") else 1
+        elif mode == "switch":
+            h = manager.switch_to(args.model, engine=args.engine,
+                                  ctx=args.ctx)
+            _dump({"model": h.path, "state": h.state,
+                   "status": manager.status()})
+        elif mode == "schedule":
+            desc = model_catalog.describe(args.model)
+            cfg = model_registry.recommended_config(
+                args.model, args.engine, ctx=args.ctx)
+            plan = manager.scheduler.schedule(
+                desc, cfg, args.engine, list(manager.handles.values()),
+                strategy=args.strategy)
+            _dump({"plan": {k: v for k, v in plan.items() if k != "check"},
+                   "check": plan["check"]})
+        elif mode == "shared":
+            _dump(manager.shared_resources())
+        elif mode == "validate":
+            from . import validation6
+            validation6.single_vs_multi()
+        elif mode == "eviction":
+            from . import validation6
+            validation6.eviction_test()
+        elif mode == "soak":
+            from . import validation6
+            validation6.soak(duration_s=args.duration)
+        elif mode == "report":
+            for table in ("lifecycle_events", "model_usage",
+                          "memory_schedule", "model_registry"):
+                print(f"--- {table} ---")
+                for r in store.query(
+                        f"SELECT * FROM {table} ORDER BY id DESC LIMIT ?",
+                        (args.limit,)):
+                    print(json.dumps(r, ensure_ascii=False)[:240])
+        manager.close_all()
         return 0
 
     return 2

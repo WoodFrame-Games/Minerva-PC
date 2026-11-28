@@ -194,6 +194,30 @@ New modules: `hardware.py`, `cpu_manager.py`, `thermal.py`, `efficiency.py`,
 `thermal_metrics`, `runtime_profiles`; `runs`/`metrics3` also carry
 `cores`, `freq_mhz`, `thermal_status`, `efficiency`.
 
+## MINERVA 6.0 — model lifecycle
+
+Centralized state machine, model catalog, memory-aware scheduling, eviction,
+switching/reuse and priority scheduling for several resident GGUF models.
+See `VALIDATION6.md`.
+
+```bash
+M=~/minerva/bin/minerva
+$M v6 models
+$M v6 status
+$M v6 schedule --model ~/models/SmolLM2-135M-Instruct-Q4_K_M.gguf --ctx 512
+$M v6 run --model ~/models/SmolLM2-135M-Instruct-Q4_K_M.gguf -p "What is 2+2?"
+$M v6 eviction
+$M v6 validate
+$M v6 soak --duration 300
+$M v6 shared
+$M v6 report
+```
+
+New modules: `lifecycle.py`, `model_registry.py`, `memory_scheduler.py`,
+`task_scheduler.py`, `validation6.py`. New SQLite tables: `lifecycle_events`,
+`model_usage`, `memory_schedule`, `model_registry`.
+
 All raw results are in `~/minerva/minerva.db` (`probes`, `plans`, `runs`,
 `validation`, `metrics3`, `events`, `engines`, `cross_runs`,
-`hardware_profiles`, `thermal_metrics`, `runtime_profiles`).
+`hardware_profiles`, `thermal_metrics`, `runtime_profiles`,
+`lifecycle_events`, `model_usage`, `memory_schedule`, `model_registry`).
