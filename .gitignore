@@ -23,3 +23,5 @@ autotune5b.json
 # Local results and debugging helpers
 minerva.db
 connect_proxy.py
+
+dlg.json
