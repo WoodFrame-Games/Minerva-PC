@@ -310,17 +310,22 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "save":
             from . import dialogue
             existing = []
+            extra: dict = {}
             path = Path(args.file)
             if path.is_file():
                 valid = False
                 try:
-                    loaded = dialogue.load(path)
-                    valid = isinstance(loaded, list) and all(
-                        isinstance(m, dict) and "role" in m and "content" in m
-                        for m in loaded
-                    )
-                    if valid:
-                        existing = loaded
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    if (isinstance(raw, dict)
+                            and isinstance(raw.get("messages"), list)
+                            and all(
+                                isinstance(m, dict) and "role" in m
+                                and "content" in m
+                                for m in raw["messages"])):
+                        existing = raw["messages"]
+                        extra = {k: v for k, v in raw.items()
+                                 if k != "messages"}
+                        valid = True
                 except Exception as exc:
                     print(f"[warning] файл контекста не читается: {exc}",
                           file=sys.stderr)
@@ -330,10 +335,10 @@ def main(argv: list[str] | None = None) -> int:
                         backup = path.with_name(
                             f"{path.name}.bak.{int(time.time())}")
                     path.replace(backup)
-                    print(f"[warning] старый файл сохранён как {backup}",
-                          file=sys.stderr)
+                    print(f"[warning] чужой/повреждённый файл сохранён как "
+                          f"{backup}", file=sys.stderr)
             existing.append({"role": args.role, "content": args.prompt})
-            saved = dialogue.save(args.file, existing)
+            saved = dialogue.save(args.file, existing, **extra)
             print(f"[MINERVA] saved {saved} ({len(existing)} messages)")
         else:
             path = Path(args.file)

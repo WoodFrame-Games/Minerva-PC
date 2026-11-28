@@ -8,8 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from minerva import (config, gguf, hardware, memory_scheduler, planner,
-                     predictor, quality, query_analyzer, store)
+from minerva import (config, dialogue, gguf, hardware, memory_scheduler,
+                     planner, predictor, quality, query_analyzer, store)
 
 
 class IsolatedDB(unittest.TestCase):
@@ -75,6 +75,11 @@ class QualityTests(unittest.TestCase):
         for answer in ("2+2", "2+2 = ?", "I don't know what 2+2 is."):
             self.assertEqual(quality.score_pair(p, answer), 0.0, answer)
 
+    def test_fraction_phrased_answer(self):
+        p = "What is 1/3? Answer with just the number."
+        for answer in ("The answer is 1/3", "It is 1/3."):
+            self.assertEqual(quality.score_pair(p, answer), 1.0, answer)
+
     def test_fraction_echo_is_not_an_answer(self):
         p = "What is 1/3? Answer with just the number."
         for answer in ("1/3 = ?", "I don't know what 1/3 is."):
@@ -122,14 +127,19 @@ class AnalyzerTests(unittest.TestCase):
         for text in ("Перевод на английский: кот",
                      "Перевод с французского нужен",
                      "Дай перевод фразы", "Перевод на итальянский",
-                     "Сделай перевод на украинский"):
+                     "Сделай перевод на украинский",
+                     "Перевод на арабский",
+                     "Переведи, пожалуйста, это", "Переведи: hello",
+                     "Переведи.", "Нужен перевод"):
             self.assertEqual(query_analyzer.analyze(
                 text, save=False)["task_type"], "translation", text)
 
     def test_money_is_not_translation(self):
         for text in ("Можешь перевести деньги?",
                      "Нужен перевод денег на карту",
-                     "Нужно перевести бабушку через дорогу"):
+                     "Нужно перевести бабушку через дорогу",
+                     "Переведи мне деньги на карту", "Переведи 500 рублей",
+                     "Дай перевод денег", "Нужен перевод средств"):
             self.assertNotEqual(query_analyzer.analyze(
                 text, save=False)["task_type"], "translation", text)
 
@@ -241,6 +251,20 @@ class SchedulerTests(unittest.TestCase):
             rss_mb = 500.0
         s = memory_scheduler.MemoryScheduler()
         self.assertEqual(s.headroom_mb([H()]), s.budget_mb)
+
+
+class DialogueTests(unittest.TestCase):
+    def test_extra_fields_preserved(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "ctx.json"
+            p.write_text(json.dumps({"title": "my data", "k": 1,
+                                     "messages": []}), encoding="utf-8")
+            dialogue.save(p, [{"role": "user", "content": "hi"}],
+                          title="my data", k=1)
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(raw["title"], "my data")
+        self.assertEqual(raw["k"], 1)
+        self.assertEqual(len(raw["messages"]), 1)
 
 
 class RecoveryTests(IsolatedDB):

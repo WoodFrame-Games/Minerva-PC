@@ -21,14 +21,10 @@ PATTERNS = [
     ]),
     ("translation", [
         r"\b(translate|translation|translat)\b",
-        r"(?<!\w)переведи(?:те)? (?!(денег|деньги|бабушку))",
-        r"можешь перевести (?!(денег|деньги|бабушку))",
-        r"нужно перевести (?!(денег|деньги|бабушку))",
-        r"нужен перевод (?!(денег|деньги|на карту))",
-        r"дай перевод",
-        r"сделай перевод на " + LANG,
-        r"перевод на " + LANG,
-        r"перевод с " + LANG,
+        r"(?<!\w)переведи\b",
+        r"(?<!\w)перевести\b",
+        r"нужен перевод", r"дай перевод", r"сделай перевод",
+        r"перевод на\s+\w+", r"перевод с\s+\w+",
         r"перевод (фразы|текста|слова|предложения)",
     ]),
     ("summarization", [
@@ -61,6 +57,11 @@ def analyze(text: str, *, save: bool = True) -> dict:
         if any(re.search(p, lower) for p in patterns):
             task_type = name
             break
+    # A "translation" of money/granny is not language translation.
+    NON_LANGUAGE = ("деньг", "денег", "рубл", "средств", "на карту", "бабушк",
+                    "переводчик")
+    if task_type == "translation" and any(h in lower for h in NON_LANGUAGE):
+        task_type = "general_chat"
     words = len(re.findall(r"\w+", text or ""))
     context_tokens = max(1, int(len(text or "") / 4))
     numbers = len(re.findall(r"\d+", text or ""))

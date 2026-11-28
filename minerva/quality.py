@@ -127,7 +127,10 @@ def score_pair(prompt: str, answer: str) -> float | None:
             # Drop the echoed question expression: "2+2=4" and
             # "The answer to 2+2 is 4." must read as a single answer.
             expression = re.sub(r"\s+", "", m.group(1))
-            bare = text.strip().rstrip(".")
+            bare = re.sub(
+                r"^(?:the answer is|answer:|it is|this is|result is)\s*",
+                "", text.strip(),
+            ).rstrip(".")
             if (not value.is_integer()
                     and not any(c.isalpha() or c in "=?!," for c in bare)
                     and re.sub(r"\s+", "", bare) == expression):
