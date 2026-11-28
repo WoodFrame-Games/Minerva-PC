@@ -17,7 +17,7 @@ No cgroups, no root, no CUDA/NVIDIA assumptions.
 - llama.cpp built locally with `-march=armv8.2-a+fp16+dotprod`
   (`Clang 21.1.8 for Android aarch64`, version 1.1.0-dev)
 - Local launcher uses `_exit()` to avoid a bionic static-destructor segfault
-  on exit (patch lives in `build_llama.sh`, not upstream)
+  on exit (patch lives in `patches/llama_cli_exit.patch`, applied by `build_llama.sh`)
 
 ## Modules
 
@@ -31,6 +31,16 @@ No cgroups, no root, no CUDA/NVIDIA assumptions.
 | `minerva/quality.py` | Keyword probe per prompt, detects substantial quality loss |
 | `minerva/experiments.py` | Stage 4: engine comparison, quantization, auto-tune, memory-pressure test |
 | `minerva/cli.py` | CLI |
+
+## Tests
+
+```bash
+cd ~/minerva
+python3 -m unittest discover -s tests -v
+```
+
+No model files or network are required; tests use synthetic GGUF files in a
+temporary directory and an isolated SQLite database.
 
 ## Install / build
 

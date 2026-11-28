@@ -42,13 +42,15 @@ def _has_token(text: str, keyword: str) -> bool:
     # Numeric: compare parsed values, not substrings.
     if re.fullmatch(r"-?\d+(?:\.\d+)?", token):
         want = float(token)
-        for found in re.findall(r"-?\d+(?:\.\d+)?", text):
-            try:
-                if abs(float(found) - want) < 1e-9:
-                    return True
-            except ValueError:
-                continue
-        return False
+        found = re.findall(r"-?\d+(?:[.,]\d+)?", text)
+        # A correct short answer contains exactly one number. "12+7 is 20,
+        # not 19" and "4,5" contain several and must not be accepted.
+        if len(found) != 1:
+            return False
+        try:
+            return abs(float(found[0].replace(",", ".")) - want) < 1e-9
+        except ValueError:
+            return False
 
     cyrillic = any("\u0400" <= c <= "\u04ff" for c in token)
     if cyrillic:
@@ -125,8 +127,19 @@ def score_pair(prompt: str, answer: str) -> float | None:
     if m:
         value = _safe_expr(m.group(1))
         if value is not None:
-            token = str(int(value)) if value.is_integer() else str(value)
-            return float(_has_token(text, token))
+            found = re.findall(r"-?\d+(?:[.,]\d+)?", text)
+            if value.is_integer():
+                return float(len(found) == 1
+                             and abs(float(found[0].replace(",", "."))
+                                     - value) < 1e-9)
+            # Non-integer result: accept the exact fraction or a decimal
+            # written with full precision, never a rounded 0.33 for 1/3.
+            fraction = re.sub(r"\s+", "", m.group(1))
+            if fraction in text:
+                return 1.0
+            return float(len(found) == 1
+                         and abs(float(found[0].replace(",", "."))
+                                 - value) < 1e-6)
     return None
 
 

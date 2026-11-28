@@ -15,7 +15,8 @@ PATTERNS = [
     ]),
     ("translation", [
         r"\b(translate|translation|translat)\b",
-        r"перевед", r"перевод",
+        r"(?<!\w)переведи(?:те)?\b",
+        r"сделай перевод", r"перевод на\b", r"перевод с\b",
     ]),
     ("summarization", [
         r"(?<!\w)(summary|summar|summarize|summarization|tl;dr|outline)",
@@ -27,8 +28,11 @@ PATTERNS = [
     ]),
     ("reasoning", [
         r"\b(why|explain|compare|prove|solve|step by step)\b",
-        r"почему", r"\bобъясни\b", r"\bсравни\b", r"\bреши\b",
-        r"\bдокажи\b",
+        r"почему",
+        r"(?<!\w)объясни(?:те|ть)?\b",
+        r"(?<!\w)сравни(?:те|ть)?\b",
+        r"(?<!\w)реши(?:те|ть)?\b",
+        r"(?<!\w)докажи(?:те|ть)?\b",
     ]),
 ]
 

@@ -85,6 +85,29 @@
 Итог: не «всё исправлено», а «критичные функциональные баги исправлены,
 ограничения измерений названы прямо».
 
+## Четвёртый раунд (после последнего разбора)
+
+| Пункт | Статус | Что реально |
+|-------|--------|-------------|
+| 1 sliding window OOM-риск | fixed | KV для Gemma 3 считается по полному ctx; window больше не уменьшает бюджет |
+| 2 planner/predictor согласованы | fixed | оба используют `gguf.kv_mb(info, ctx, dtype)` без window |
+| 3 русские глаголы reasoning | fixed | `объясни(те|ть)`, `сравни(те|ть)`, `реши(те|ть)`, `докажи(те|ть)` |
+| 4 ложный translation | fixed | убраны `перевод`/`перевед` как общие подстроки |
+| 5 «12+7 is 20, not 19» | fixed | требуется ровно одно число в ответе |
+| 6 «4,5» | fixed | два числа → отказ |
+| 7 1/3 и 0.33 | fixed | дробь принимается как `1/3` или decimal с точностью 1e-6 |
+| 8 quality 1.00 мало значит | documented | score — keyword probe, не objective intelligence |
+| 9 unknown quality | documented | повторы/cascade на неизвестных промптах не срабатывают |
+| 10 capability >=2B | fixed | логарифм параметров × quantization factor из метаданных |
+| 11 bin/minerva MINERVA_HOME | fixed | launcher читает `MINERVA_HOME` |
+| 12 README | fixed | патч в `patches/`, добавлен раздел Tests |
+| 13 index.html | fixed | кнопки для всех VALIDATION*.md |
+| 14–20 достоверность | documented | в VALIDATION7/FIXES прямо указаны ограничения; ничего не «доказано сверх меры» |
+| 21 CI | not-fixed | тесты запускаются вручную |
+| 22 история git | not-fixed | старый db остался в прошлых коммитах |
+| 23 статус sliding window | fixed | исправленный статус записан здесь |
+| 24 слои/команды | documented | базовая экономия по-прежнему `-lm none` + ctx; v3–v7 — исторические имена |
+
 ## Проверка
 
 ```bash

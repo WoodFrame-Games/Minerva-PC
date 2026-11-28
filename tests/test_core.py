@@ -54,6 +54,16 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(quality.score_pair(p, "14"), 1.0)
         self.assertEqual(quality.score_pair(p, "5"), 0.0)
 
+    def test_conflicting_answer_rejected(self):
+        p = "What is 12+7? Answer with just the number."
+        self.assertEqual(quality.score_pair(p, "12+7 is 20, not 19"), 0.0)
+        self.assertEqual(quality.score_pair(p, "4,5"), 0.0)
+
+    def test_fraction_precision(self):
+        p = "What is 1/3? Answer with just the number."
+        self.assertEqual(quality.score_pair(p, "0.33"), 0.0)
+        self.assertEqual(quality.score_pair(p, "1/3"), 1.0)
+
     def test_unknown_is_none(self):
         self.assertIsNone(quality.score_pair("random unknown question", "hi"))
 
@@ -81,6 +91,17 @@ class AnalyzerTests(unittest.TestCase):
                      "Сделай перевод на английский"):
             self.assertEqual(query_analyzer.analyze(text, save=False)["task_type"],
                              "translation", text)
+
+    def test_false_translation(self):
+        for text in ("Переводчик на свадьбу", "перевод денег на карту"):
+            self.assertNotEqual(query_analyzer.analyze(
+                text, save=False)["task_type"], "translation", text)
+
+    def test_russian_reasoning_verbs(self):
+        for text in ("Объясните это", "Сравните два варианта",
+                     "Решите уравнение", "Докажите утверждение"):
+            self.assertEqual(query_analyzer.analyze(
+                text, save=False)["task_type"], "reasoning", text)
 
     def test_decided_to_buy_not_reasoning(self):
         a = query_analyzer.analyze("Я решил купить собаку", save=False)

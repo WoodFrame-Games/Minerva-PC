@@ -22,10 +22,13 @@ ENGINE_FLAGS = {"llama-server": (0.0, 0.0), "llama-cli": (1.0, 0.0),
 
 
 def _kv_mb_effective(info: dict, ctx: int, dtype: str) -> float:
-    """Sliding-window attention needs KV only for the window, not full ctx."""
-    window = int(info.get("sliding_window", 0) or 0)
-    effective = min(int(ctx), window) if window > 0 else int(ctx)
-    return gguf.kv_mb(info, effective, dtype)
+    """Conservative KV estimate.
+
+    Gemma 3 mixes sliding-window and full-attention layers. Without an
+    explicit per-layer map we MUST budget as if all layers use full ctx;
+    assuming the window everywhere underestimates memory and risks OOM.
+    """
+    return gguf.kv_mb(info, int(ctx), dtype)
 
 
 def features(info: dict, cfg: dict, available_mb: float = 0.0,

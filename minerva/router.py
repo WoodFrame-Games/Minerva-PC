@@ -15,12 +15,19 @@ class ModelRouter:
 
     @staticmethod
     def _capability(desc: dict) -> float:
-        params = float(desc.get("params_b") or 0.0)
-        base = min(1.0, params / 2.0)
-        arch = str(desc.get("architecture", "")).lower()
-        # Small architecture-specific adjustment, metadata-based only.
-        bonus = 0.05 if arch in ("qwen2", "qwen3", "llama", "gemma3") else 0.0
-        return min(1.0, base + bonus)
+        """Log-scaled, quantization-aware capability from GGUF metadata."""
+        import math
+        params = max(0.0, float(desc.get("params_b") or 0.0))
+        base = min(1.0, 0.20 + 0.25 * math.log2(params + 1.0))
+        quant = str(desc.get("quant", "")).upper()
+        q_factor = {
+            "Q2_K": 0.80, "Q3_K": 0.88, "Q4_K": 0.95,
+            "Q5_K": 0.98, "Q6_K": 1.00, "Q8_0": 1.00, "F16": 1.00,
+            "F32": 1.00,
+        }
+        factor = next((v for k, v in q_factor.items() if quant.startswith(k)),
+                      0.92)
+        return round(min(1.0, base * factor), 4)
 
     def candidates(self, analysis: dict, *, engine: str = "llama-server",
                    exclude: list[str] | None = None) -> list[dict]:
