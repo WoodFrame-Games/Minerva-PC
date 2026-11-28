@@ -217,7 +217,15 @@ class UnifiedController(AdaptiveController):
             except Exception as exc:
                 errors += 1
                 last_error = str(exc)
-                self._event("error", f"{self.engine_name} failed: {last_error}")
+                srv = getattr(self.adapter, "server", None)
+                proc = getattr(srv, "proc", None) if srv else None
+                died = proc is not None and proc.poll() is not None
+                self._event(
+                    "error",
+                    f"{self.engine_name} failed: {last_error}"
+                    + (" (process killed; restart will use smaller ctx)"
+                       if died else ""),
+                )
                 self._stop()
                 if (attempt >= self.max_restarts
                         or self.total_restarts >= self.max_session_restarts):

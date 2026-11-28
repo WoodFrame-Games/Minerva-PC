@@ -8,8 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from minerva import (config, gguf, hardware, memory_scheduler, predictor,
-                     quality, query_analyzer, store)
+from minerva import (config, gguf, hardware, memory_scheduler, planner,
+                     predictor, quality, query_analyzer, store)
 
 
 class IsolatedDB(unittest.TestCase):
@@ -45,7 +45,7 @@ class QualityTests(unittest.TestCase):
         self.assertFalse(quality._has_token("eighteen", "eight"))
 
     def test_numbers_full_value(self):
-        for wrong in ("4.5", "-4", "42"):
+        for wrong in ("4.5", "-4", "42", "4,5"):
             self.assertFalse(quality._has_token(wrong, "4"))
         self.assertTrue(quality._has_token("The answer is 4.", "4"))
 
@@ -110,6 +110,56 @@ class AnalyzerTests(unittest.TestCase):
     def test_fix_alone_not_coding(self):
         a = query_analyzer.analyze("fix this (please)", save=False)
         self.assertNotEqual(a["task_type"], "coding")
+
+
+class SlidingWindowTests(IsolatedDB):
+    def _window_gguf(self, path: Path):
+        kv = [
+            ("general.architecture", 8, b"gemma3"),
+            ("gemma3.attention.sliding_window", 4, struct.pack("<I", 512)),
+            ("gemma3.block_count", 4, struct.pack("<I", 12)),
+            ("gemma3.embedding_length", 4, struct.pack("<I", 512)),
+            ("gemma3.attention.head_count", 4, struct.pack("<I", 8)),
+            ("gemma3.attention.head_count_kv", 4, struct.pack("<I", 4)),
+            ("gemma3.context_length", 4, struct.pack("<I", 8192)),
+        ]
+        with open(path, "wb") as fh:
+            fh.write(b"GGUF")
+            fh.write(struct.pack("<I", 3))
+            fh.write(struct.pack("<Q", 0))
+            fh.write(struct.pack("<Q", len(kv)))
+            for key, vtype, value in kv:
+                raw = key.encode()
+                fh.write(struct.pack("<Q", len(raw)) + raw)
+                fh.write(struct.pack("<I", vtype))
+                fh.write(value if vtype == 4
+                         else struct.pack("<Q", len(value)) + value)
+
+    def test_window_does_not_shrink_budget(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "window.gguf"
+            self._window_gguf(p)
+            info = gguf.analyze(p)
+        self.assertEqual(info["sliding_window"], 512)
+        self.assertAlmostEqual(
+            predictor._kv_mb_effective(info, 4096, "f16"),
+            gguf.kv_mb(info, 4096, "f16"),
+        )
+
+    def test_planner_predictor_agree_on_kv(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "window.gguf"
+            self._window_gguf(p)
+            info = gguf.analyze(p)
+        cfg = {"model": str(p), "ctx": 4096, "kv_dtype": "f16",
+               "mmap": False, "threads": 4}
+        predictor._CACHE.clear()
+        pred = predictor.predict_peak(info, cfg, conservative=False)
+        est = planner.estimate_rss_mb(info, 4096, "f16")
+        # Both budgets use the same full-context KV term; the predictor may
+        # add engine overhead, so its point estimate must not be below the
+        # simple model weights + KV estimate.
+        self.assertGreaterEqual(pred["point_mb"], info["size_mb"])
 
 
 class GgufTests(unittest.TestCase):

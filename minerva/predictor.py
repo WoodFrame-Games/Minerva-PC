@@ -174,6 +174,20 @@ def _metrics(pairs: list[tuple[float, float]]) -> dict:
     }
 
 
+def _simple_base(info: dict, cfg: dict, engine: str) -> float:
+    from . import planner
+    kv = cfg.get("kv_dtype", "f16")
+    if kv == "auto":
+        kv = "f16"
+    return (info["size_mb"] + _kv_mb_effective(info, int(cfg.get("ctx", 2048)), kv)
+            + planner.COMPUTE_OVERHEAD_MB + ENGINE_OVERHEAD_MB.get(engine, 0.0))
+
+
+def _simple_predict(info: dict, cfg: dict, engine: str,
+                    calibration: float) -> float:
+    return _simple_base(info, cfg, engine) * calibration
+
+
 def evaluate() -> dict:
     """Leave-one-model-out evaluation; returns per-model and aggregate metrics."""
     data = load_samples()
@@ -194,7 +208,7 @@ def evaluate() -> dict:
         store.save_validation("predictor_eval", "analytic", "all", {}, report)
         return report
 
-    names = ("linear", "interaction", "knn", "constant")
+    names = ("linear", "interaction", "knn", "constant", "simple")
     predictions: dict[str, dict[str, list[tuple[float, float]]]] = {
         name: {} for name in names
     }
@@ -209,6 +223,9 @@ def evaluate() -> dict:
         inter = _fit_linear(X, y, interactions=True)
         knn = _fit_knn(X, y)
         median = statistics.median(y)
+        ratios = [yy / max(1.0, sx[1] + sx[3] + 200.0)
+                  for sx, yy in zip(X, y)]
+        calibration = statistics.median(ratios) if ratios else 1.0
 
         def predict_one(s: dict) -> dict[str, float]:
             return {
@@ -216,6 +233,7 @@ def evaluate() -> dict:
                 "interaction": _predict_linear(inter, s["x"], interactions=True),
                 "knn": _predict_knn(knn, s["x"]),
                 "constant": median,
+                "simple": (s["x"][1] + s["x"][3] + 200.0) * calibration,
             }
 
         for name in names:
@@ -311,6 +329,10 @@ def fit_final(model: str | None = None) -> dict:
         fit["coefficients"] = [round(c, 4) for c in _fit_linear(X, y)]
     elif model == "knn":
         fit["knn"] = _fit_knn(X, y)
+    elif model == "simple":
+        ratios = [yy / max(1.0, sx[1] + sx[3] + 200.0)
+                  for sx, yy in zip(X, y)]
+        fit["calibration"] = statistics.median(ratios)
     else:
         fit["median"] = statistics.median(y)
     _CACHE["fit"] = fit
@@ -368,9 +390,11 @@ def predict_peak(info: dict, cfg: dict, available_mb: float = 0.0,
                  hw: dict | None = None) -> dict:
     fit = fit_final()
     analytic = analytic_peak(info, cfg, engine)
-    if (fit["model"] == "analytic"
-            or info["size_mb"] > fit.get("max_model_mb", 0) * 1.3):
-        # Never extrapolate a small-model kNN to a much larger model.
+    if fit["model"] == "simple":
+        point = _simple_predict(info, cfg, engine, fit["calibration"])
+    elif (fit["model"] == "analytic"
+          or info["size_mb"] > fit.get("max_model_mb", 0) * 1.3):
+        # Never extrapolate a small-model statistical model to a much larger model.
         point = analytic
     else:
         statistical = (_predict_with(

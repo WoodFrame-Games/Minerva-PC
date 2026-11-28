@@ -32,6 +32,26 @@ No cgroups, no root, no CUDA/NVIDIA assumptions.
 | `minerva/experiments.py` | Stage 4: engine comparison, quantization, auto-tune, memory-pressure test |
 | `minerva/cli.py` | CLI |
 
+## Simple product commands
+
+```bash
+~/minerva/bin/minerva run ~/models/model.gguf            # no flags needed
+~/minerva/bin/minerva serve ~/models/model.gguf --port 8080
+~/minerva/bin/minerva doctor
+~/minerva/bin/minerva context save dialogue.json -p "hello"
+~/minerva/bin/minerva context prompt dialogue.json -p "next"
+~/minerva/bin/minerva share        # sanitized measurements (no paths)
+```
+
+`v3`-`v7` are experimental: set `MINERVA_EXPERIMENTAL=1` to use them.
+If a model does not fit, MINERVA says so and suggests `--ctx 1024` or a
+smaller quantization.
+
+Raw evidence: `evidence/single_param.csv` (5 repeats, one flag changed) and
+`evidence/long_dialogue.csv` (memory pressure + process kill/restart).
+Regenerate with `python3 tools/evidence_single_param.py` and
+`python3 tools/long_dialogue.py`.
+
 ## Tests
 
 ```bash

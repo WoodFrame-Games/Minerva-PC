@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -15,6 +16,16 @@ DEFAULT_MODEL = str(config.MODELS_DIR / "qwen2.5-1.5b-instruct-Q4_K_M.gguf")
 
 def _dump(data: dict) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def _refuse(exc: Exception) -> None:
+    print(
+        "Не поместится в доступную RAM.\n"
+        "  Возьмите контекст поменьше: --ctx 1024\n"
+        "  или квант поменьше: Q2_K / Q4_K_M вместо Q8_0.\n"
+        f"  Причина: {exc}",
+        file=sys.stderr,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -42,7 +53,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("run", help="generate once with an auto plan")
     r.add_argument("model", nargs="?", default=DEFAULT_MODEL)
-    r.add_argument("-p", "--prompt", required=True)
+    r.add_argument("-p", "--prompt",
+                   default="What is 2+2? Answer with just the number.")
     r.add_argument("--ctx", type=int, default=2048)
     r.add_argument("--kv", choices=planner.KV_CHOICES, default="auto")
     r.add_argument("--threads", type=int, default=None)
@@ -66,6 +78,23 @@ def build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("report", help="show stored run results")
     rp.add_argument("--limit", type=int, default=30)
 
+    sv = sub.add_parser("serve", help="start llama-server with selected flags")
+    sv.add_argument("model", nargs="?", default=DEFAULT_MODEL)
+    sv.add_argument("--ctx", type=int, default=2048)
+    sv.add_argument("--port", type=int, default=8080)
+    sv.add_argument("--host", default="0.0.0.0")
+    sv.add_argument("--kv", choices=planner.KV_CHOICES, default="auto")
+    sv.add_argument("--threads", type=int, default=None)
+
+    sub.add_parser("doctor", help="check local setup and explain fixes")
+
+    ctx = sub.add_parser("context", help="save/restore dialogue context")
+    ctx.add_argument("action", choices=["save", "load", "prompt"])
+    ctx.add_argument("file", nargs="?", default=str(config.HOME / "dialogue.json"))
+    ctx.add_argument("-p", "--prompt", default="")
+
+    sub.add_parser("share", help="create a sanitized measurements report")
+
     v = sub.add_parser("validate", help="MINERVA 2.0 validation suite")
     v.add_argument("mode", choices=["samectx", "models", "quality",
                                     "timings", "soak", "predict",
@@ -78,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--n", type=int, default=200)
     v.add_argument("--duration", type=int, default=120)
     v.add_argument("--limit", type=int, default=50)
-    v3 = sub.add_parser("v3", help="MINERVA 3.0 adaptive inference")
+    v3 = sub.add_parser("v3", help="experimental (MINERVA_EXPERIMENTAL=1)")
     v3.add_argument("mode", choices=["monitor", "budget", "preflight",
                                      "run", "predict-eval", "unfamiliar",
                                      "stress", "compare", "report"])
@@ -92,7 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     v3.add_argument("--duration", type=int, default=1800)
     v3.add_argument("--limit", type=int, default=40)
 
-    v4 = sub.add_parser("v4", help="MINERVA 4.0 engine-independent layer")
+    v4 = sub.add_parser("v4", help="experimental (MINERVA_EXPERIMENTAL=1)")
     v4.add_argument("mode", choices=["engines", "model", "budget", "select",
                                      "run", "bench", "predict-eval", "report"])
     v4.add_argument("--model", default=DEFAULT_MODEL)
@@ -103,7 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     v4.add_argument("--repeats", type=int, default=3)
     v4.add_argument("--n", type=int, default=20)
 
-    v5 = sub.add_parser("v5", help="MINERVA 5.0 hardware/runtime intelligence")
+    v5 = sub.add_parser("v5", help="experimental (MINERVA_EXPERIMENTAL=1)")
     v5.add_argument("mode", choices=["hardware", "cpu", "thermal", "run",
                                      "predict-perf", "autotune", "efficiency",
                                      "soak", "compare", "report"])
@@ -118,7 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
     v5.add_argument("--duration", type=int, default=600)
     v5.add_argument("--limit", type=int, default=40)
 
-    v6 = sub.add_parser("v6", help="MINERVA 6.0 model lifecycle")
+    v6 = sub.add_parser("v6", help="experimental (MINERVA_EXPERIMENTAL=1)")
     v6.add_argument("mode", choices=["models", "status", "load", "unload",
                                      "run", "switch", "schedule", "shared",
                                      "validate", "eviction", "soak",
@@ -134,7 +163,7 @@ def build_parser() -> argparse.ArgumentParser:
     v6.add_argument("--duration", type=int, default=300)
     v6.add_argument("--limit", type=int, default=40)
 
-    v7 = sub.add_parser("v7", help="MINERVA 7.0 inference intelligence")
+    v7 = sub.add_parser("v7", help="experimental (MINERVA_EXPERIMENTAL=1)")
     v7.add_argument("mode", choices=["analyze", "route", "run", "optimize",
                                      "compare", "report"])
     v7.add_argument("-p", "--prompt", default="What is 12+7? Answer briefly.")
@@ -165,12 +194,16 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "plan":
         info = gguf.analyze(args.model)
         data = device.probe()
-        cfg = planner.make_plan(
-            info, data["memory"], data["cpu"], ctx_request=args.ctx,
-            kv_dtype=args.kv, threads=args.threads,
-            flash_attn=not args.no_fa, safety=args.safety,
-            reserve_mb=args.reserve,
-        )
+        try:
+            cfg = planner.make_plan(
+                info, data["memory"], data["cpu"], ctx_request=args.ctx,
+                kv_dtype=args.kv, threads=args.threads,
+                flash_attn=not args.no_fa, safety=args.safety,
+                reserve_mb=args.reserve,
+            )
+        except (MemoryError, ValueError) as exc:
+            _refuse(exc)
+            return 2
         cfg["timestamp"] = data["timestamp"]
         cfg["kv_table"] = planner.kv_cache_table(info)
         if args.save:
@@ -181,11 +214,15 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "run":
         info = gguf.analyze(args.model)
         data = device.probe()
-        cfg = planner.make_plan(
-            info, data["memory"], data["cpu"], ctx_request=args.ctx,
-            kv_dtype=args.kv, threads=args.threads,
-            flash_attn=not args.no_fa,
-        )
+        try:
+            cfg = planner.make_plan(
+                info, data["memory"], data["cpu"], ctx_request=args.ctx,
+                kv_dtype=args.kv, threads=args.threads,
+                flash_attn=not args.no_fa,
+            )
+        except (MemoryError, ValueError) as exc:
+            _refuse(exc)
+            return 2
         print(f"[MINERVA] ctx={cfg['ctx']} kv={cfg['kv_dtype']} "
               f"t={cfg['threads']} est_rss={cfg['estimated_rss_mb']} MB",
               file=sys.stderr)
@@ -263,6 +300,99 @@ def main(argv: list[str] | None = None) -> int:
         elif mode == "report":
             validation.report(args.limit)
         return 0
+
+    if cmd == "context":
+        from . import dialogue
+        if args.action == "save":
+            msg = {"role": "user", "content": args.prompt}
+            saved = dialogue.save(args.file, [msg])
+            print(f"[MINERVA] saved {saved}")
+        elif args.action == "load":
+            _dump(dialogue.load(args.file))
+        else:
+            messages = dialogue.load(args.file)
+            print(dialogue.build_prompt(messages, args.prompt))
+        return 0
+
+    if cmd == "share":
+        rows = store.query(
+            "SELECT engine, gen_tps, peak_rss_mb, quality FROM runs "
+            "ORDER BY id DESC LIMIT 50"
+        )
+        safe = []
+        for r in rows:
+            safe.append({
+                "engine": r.get("engine") or "unknown",
+                "tps": r.get("gen_tps"), "rss_mb": r.get("peak_rss_mb"),
+                "quality": r.get("quality"),
+            })
+        _dump({
+            "note": "sanitized: no paths, no device model, no phone number",
+            "samples": len(safe), "runs": safe,
+        })
+        return 0
+
+    if cmd == "serve":
+        info = gguf.analyze(args.model)
+        data = device.probe()
+        try:
+            cfg = planner.make_plan(
+                info, data["memory"], data["cpu"], ctx_request=args.ctx,
+                kv_dtype=args.kv, threads=args.threads,
+            )
+        except (MemoryError, ValueError) as exc:
+            _refuse(exc)
+            return 2
+        flags = planner.to_server_flags(cfg, port=args.port, host=args.host)
+        cmd = [device.llama_bin("llama-server")] + flags
+        print(f"[MINERVA] chat endpoint: http://{args.host}:{args.port}/v1/chat/completions",
+              file=sys.stderr)
+        print(f"[MINERVA] flags: {' '.join(flags)}", file=sys.stderr)
+        proc = subprocess.Popen(cmd)
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            proc.terminate()
+            return proc.wait()
+
+    if cmd == "doctor":
+        checks = [{
+            "item": "python", "ok": sys.version_info >= (3, 11),
+            "fix": "pkg install python",
+        }]
+        for name, path in (
+            ("llama-server", device.llama_bin("llama-server")),
+            ("llama-cli", device.llama_bin("llama-cli")),
+        ):
+            checks.append({
+                "item": name, "ok": Path(path).is_file(),
+                "fix": "bash ~/minerva/build_llama.sh (или pkg install llama-cpp)",
+            })
+        for name in ("clang", "cmake"):
+            found = device.tools().get(name, {}).get("path")
+            checks.append({
+                "item": name, "ok": bool(found),
+                "fix": f"pkg install {name}",
+            })
+        checks.append({
+            "item": "models directory", "ok": config.MODELS_DIR.is_dir(),
+            "fix": f"создайте {config.MODELS_DIR} и положите туда GGUF",
+        })
+        checks.append({
+            "item": "writable home", "ok": os.access(config.HOME, os.W_OK),
+            "fix": "проверьте права на ~/minerva",
+        })
+        for c in checks:
+            print(f"{'[OK]' if c['ok'] else '[MISSING]'} {c['item']}"
+                  + ("" if c["ok"] else f" -> {c['fix']}"))
+        return 0 if all(c["ok"] for c in checks) else 1
+
+    if cmd in ("v3", "v4", "v5", "v6", "v7"):
+        if os.getenv("MINERVA_EXPERIMENTAL") != "1":
+            print("Команды v3-v7 экспериментальны. "
+                  "Установите MINERVA_EXPERIMENTAL=1, чтобы их использовать.",
+                  file=sys.stderr)
+            return 2
 
     if cmd == "v3":
         from . import budget as bmod, monitor as mmod, predictor, validation3

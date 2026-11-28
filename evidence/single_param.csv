@@ -1,0 +1,11 @@
+variant,changed,repeat,model,quant,ctx,rss_mb,hwm_mb,vpeak_mb,ttft_s,prefill_ms,decode_ms,tps,load_s,quality
+stock_mmap,none,0,SmolLM2-135M-Instruct-Q4_K_M.gguf,Q4_K_M,1024,213.6,213.6,3149.1,0.156,145.5,116.55,68.64,0.58,1
+stock_mmap,none,1,SmolLM2-135M-Instruct-Q4_K_M.gguf,Q4_K_M,1024,213.8,213.8,3165.1,0.1385,122.12,81.52,98.14,0.34,1
+stock_mmap,none,2,SmolLM2-135M-Instruct-Q4_K_M.gguf,Q4_K_M,1024,213.9,213.9,3097.1,0.1301,124.24,80.27,99.66,0.33,1
+stock_mmap,none,3,SmolLM2-135M-Instruct-Q4_K_M.gguf,Q4_K_M,1024,213.1,213.1,3137.1,0.1532,142.07,76.55,104.51,0.33,1
+stock_mmap,none,4,SmolLM2-135M-Instruct-Q4_K_M.gguf,Q4_K_M,1024,213.3,213.3,3137.1,0.1862,181.02,170.32,46.97,0.34,1
+no_mmap_only,mmap,0,SmolLM2-135M-Instruct-Q4_K_M.gguf,Q4_K_M,1024,194.8,194.8,3084.2,0.1456,129.64,106.02,75.46,0.44,1
+no_mmap_only,mmap,1,SmolLM2-135M-Instruct-Q4_K_M.gguf,Q4_K_M,1024,195.1,195.1,3140.2,0.141,133.88,88.75,90.14,0.45,1
+no_mmap_only,mmap,2,SmolLM2-135M-Instruct-Q4_K_M.gguf,Q4_K_M,1024,195.0,195.0,3122.2,0.1263,121.69,98.5,81.22,0.43,1
+no_mmap_only,mmap,3,SmolLM2-135M-Instruct-Q4_K_M.gguf,Q4_K_M,1024,194.5,194.5,3090.2,0.1263,122.67,108.77,73.55,0.43,1
+no_mmap_only,mmap,4,SmolLM2-135M-Instruct-Q4_K_M.gguf,Q4_K_M,1024,194.6,194.6,3060.2,0.1354,125.88,71.27,112.25,0.45,1
