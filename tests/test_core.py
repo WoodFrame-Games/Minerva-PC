@@ -83,7 +83,10 @@ class QualityTests(unittest.TestCase):
 
     def test_fraction_echo_is_not_an_answer(self):
         p = "What is 1/3? Answer with just the number."
-        for answer in ("1/3 = ?", "I don't know what 1/3 is."):
+        for answer in ("1/3 = ?", "I don't know what 1/3 is.",
+                       "-1/3", "It is not 1/3", "Definitely not 1/3.",
+                       "I cannot compute 1/3.", "What is 1/3",
+                       "1/3 is 0.5"):
             self.assertEqual(quality.score_pair(p, answer), 0.0, answer)
         self.assertEqual(quality.score_pair(p, "1/3"), 1.0)
 
@@ -135,7 +138,13 @@ class AnalyzerTests(unittest.TestCase):
                      "Переведи на английский: у меня нет денег",
                      "Переведи это предложение про бабушку",
                      "Переведи текст о средствах защиты",
-                     "Переведи слово переводчик на английский"):
+                     "Переведи слово переводчик на английский",
+                     "Как перевести это на английский?",
+                     "Помоги перевести текст", "Надо перевести письмо",
+                     "Можете перевести это?",
+                     "Перевести на английский: кот",
+                     "Перевод на иврит", "Перевод на хинди",
+                     "Перевод на латынь"):
             self.assertEqual(query_analyzer.analyze(
                 text, save=False)["task_type"], "translation", text)
 
@@ -146,7 +155,11 @@ class AnalyzerTests(unittest.TestCase):
                      "Переведи мне деньги на карту", "Переведи 500 рублей",
                      "Дай перевод денег", "Нужен перевод средств",
                      "Перевод на другую работу", "Перевод на удалёнку",
-                     "перевести часы на зимнее время"):
+                     "перевести часы на зимнее время",
+                     "Можешь перевести мне деньги?",
+                     "Переведи Пете 500 рублей",
+                     "Нужно перевести 500 рублей другу",
+                     "перевести стрелки часов"):
             self.assertNotEqual(query_analyzer.analyze(
                 text, save=False)["task_type"], "translation", text)
 

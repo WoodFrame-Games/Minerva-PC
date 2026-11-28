@@ -128,11 +128,16 @@ def score_pair(prompt: str, answer: str) -> float | None:
             # "The answer to 2+2 is 4." must read as a single answer.
             expression = re.sub(r"\s+", "", m.group(1))
             if not value.is_integer():
-                # Any leading phrase is fine as long as the fraction is the
-                # last numeric token: "It's 1/3", "Ответ: 1/3", "The answer
-                # is 1/3". Echoed questions put text after the fraction.
-                tail = re.search(re.escape(expression) + r"[.\s]*$", text)
-                if tail and not re.search(r"\d", text[:tail.start()]):
+                # Accept only a plain fraction answer, optionally preceded by
+                # a short "answer is" phrase. Reject negation, questions, a
+                # wrong sign and echoed problem statements.
+                tail = re.search(
+                    r"(?<![-\d/])" + re.escape(expression) + r"[.\s]*$", text
+                )
+                bad = re.search(
+                    r"\b(?:not|cannot|can't|не|нет|what is)\b", text
+                )
+                if tail and not bad and not re.search(r"\d", text[:tail.start()]):
                     return 1.0
             stripped = text.replace(expression, " ")
             for sep in re.findall(r"[0-9+\-*/().\s]+", text):
