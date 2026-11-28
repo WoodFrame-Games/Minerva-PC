@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import (__version__, config, experiments, gguf, planner,
@@ -309,20 +310,49 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "save":
             from . import dialogue
             existing = []
-            if Path(args.file).is_file():
+            path = Path(args.file)
+            if path.is_file():
+                valid = False
                 try:
-                    existing = dialogue.load(args.file)
+                    loaded = dialogue.load(path)
+                    valid = isinstance(loaded, list) and all(
+                        isinstance(m, dict) and "role" in m and "content" in m
+                        for m in loaded
+                    )
+                    if valid:
+                        existing = loaded
                 except Exception as exc:
-                    print(f"[warning] повреждённый файл контекста ({exc}); "
-                          "создаём новый", file=sys.stderr)
+                    print(f"[warning] файл контекста не читается: {exc}",
+                          file=sys.stderr)
+                if not valid:
+                    backup = path.with_name(path.name + ".bak")
+                    if backup.exists():
+                        backup = path.with_name(
+                            f"{path.name}.bak.{int(time.time())}")
+                    path.replace(backup)
+                    print(f"[warning] старый файл сохранён как {backup}",
+                          file=sys.stderr)
             existing.append({"role": args.role, "content": args.prompt})
             saved = dialogue.save(args.file, existing)
             print(f"[MINERVA] saved {saved} ({len(existing)} messages)")
-        elif args.action == "load":
-            _dump(dialogue.load(args.file))
         else:
-            messages = dialogue.load(args.file)
-            print(dialogue.build_prompt(messages, args.prompt))
+            path = Path(args.file)
+            if not path.is_file():
+                print(f"[error] файл контекста не найден: {path}\n"
+                      "  Сначала: minerva context save <file> -p \"...\"",
+                      file=sys.stderr)
+                return 2
+            try:
+                messages = dialogue.load(path)
+            except Exception as exc:
+                print(f"[error] файл контекста повреждён: {exc}\n"
+                      "  Старый файл не изменён; создайте новый через save",
+                      file=sys.stderr)
+                return 2
+            if args.action == "load":
+                _dump(messages)
+            else:
+                print(dialogue.build_prompt(messages, args.prompt))
         return 0
 
     if cmd == "share":

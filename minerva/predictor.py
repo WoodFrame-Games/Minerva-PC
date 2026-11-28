@@ -334,6 +334,7 @@ def fit_final(model: str | None = None) -> dict:
         ratios = [yy / max(1.0, s["base"])
                   for s, yy in zip(data, y)]
         fit["calibration"] = statistics.median(ratios)
+        fit["ref_ctx"] = ref_ctx
     else:
         fit["median"] = statistics.median(y)
     _CACHE["fit"] = fit
@@ -395,8 +396,7 @@ def predict_peak(info: dict, cfg: dict, available_mb: float = 0.0,
         # Calibration must come from the currently visible measurements, not
         # from a fit cached against a different database.
         current = load_samples()
-        ratios = [s["y"] / max(1.0, s["x"][1] + s["x"][3] + 200.0)
-                  for s in current]
+        ratios = [s["y"] / max(1.0, s["base"]) for s in current]
         calibration = (statistics.median(ratios) if ratios
                        else fit.get("calibration", 1.0))
         point = _simple_predict(info, cfg, engine, calibration)
@@ -420,7 +420,7 @@ def predict_peak(info: dict, cfg: dict, available_mb: float = 0.0,
         "conservative_mb": round(value, 1),
         "margin_mb": fit["margin_mb"],
         "model": fit["model"],
-        "ref_ctx": fit["ref_ctx"],
+        "ref_ctx": fit.get("ref_ctx"),
     }
 
 

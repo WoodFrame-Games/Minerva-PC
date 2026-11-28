@@ -127,6 +127,11 @@ def score_pair(prompt: str, answer: str) -> float | None:
             # Drop the echoed question expression: "2+2=4" and
             # "The answer to 2+2 is 4." must read as a single answer.
             expression = re.sub(r"\s+", "", m.group(1))
+            bare = text.strip().rstrip(".")
+            if (not value.is_integer()
+                    and not any(c.isalpha() or c in "=?!," for c in bare)
+                    and re.sub(r"\s+", "", bare) == expression):
+                return 1.0
             stripped = text.replace(expression, " ")
             for sep in re.findall(r"[0-9+\-*/().\s]+", text):
                 compact = re.sub(r"\s+", "", sep)
@@ -134,10 +139,10 @@ def score_pair(prompt: str, answer: str) -> float | None:
                     stripped = stripped.replace(sep, " ")
             found = re.findall(r"-?\d+(?:[.,]\d+)?", stripped)
             if not found:
-                # An echoed question is not an answer. Only an exact fraction
-                # answer ("1/3") is acceptable with no remaining numbers.
-                return float((not value.is_integer())
-                             and expression in re.sub(r"\s+", "", text))
+                # Only a bare exact fraction ("1/3", "1/3.") counts. An
+                # echoed question such as "1/3 = ?" must not.
+                compact = re.sub(r"\s+", "", stripped).strip("=.?!")
+                return float((not value.is_integer()) and compact == expression)
             if value.is_integer():
                 return float(len(found) == 1
                              and abs(float(found[0].replace(",", "."))

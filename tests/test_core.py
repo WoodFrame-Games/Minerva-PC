@@ -75,6 +75,12 @@ class QualityTests(unittest.TestCase):
         for answer in ("2+2", "2+2 = ?", "I don't know what 2+2 is."):
             self.assertEqual(quality.score_pair(p, answer), 0.0, answer)
 
+    def test_fraction_echo_is_not_an_answer(self):
+        p = "What is 1/3? Answer with just the number."
+        for answer in ("1/3 = ?", "I don't know what 1/3 is."):
+            self.assertEqual(quality.score_pair(p, answer), 0.0, answer)
+        self.assertEqual(quality.score_pair(p, "1/3"), 1.0)
+
     def test_unknown_is_none(self):
         self.assertIsNone(quality.score_pair("random unknown question", "hi"))
 
@@ -114,8 +120,17 @@ class AnalyzerTests(unittest.TestCase):
 
     def test_translation_phrases(self):
         for text in ("Перевод на английский: кот",
-                     "Перевод с французского нужен"):
+                     "Перевод с французского нужен",
+                     "Дай перевод фразы", "Перевод на итальянский",
+                     "Сделай перевод на украинский"):
             self.assertEqual(query_analyzer.analyze(
+                text, save=False)["task_type"], "translation", text)
+
+    def test_money_is_not_translation(self):
+        for text in ("Можешь перевести деньги?",
+                     "Нужен перевод денег на карту",
+                     "Нужно перевести бабушку через дорогу"):
+            self.assertNotEqual(query_analyzer.analyze(
                 text, save=False)["task_type"], "translation", text)
 
     def test_russian_reasoning_verbs(self):
@@ -327,6 +342,24 @@ class PredictorTests(IsolatedDB):
                                           "mmap": False})
         self.assertNotEqual(p["model"], "analytic")
         self.assertGreaterEqual(p["point_mb"], 152.0)
+
+    def test_simple_uses_same_base_formula(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "m.gguf"
+            self._sparse_gguf(p, 100.0)
+            info = gguf.analyze(p)
+            cfg = {"model": str(p), "ctx": 512, "kv_dtype": "f16",
+                   "mmap": False, "threads": 4}
+            base = predictor._simple_base(info, cfg, "llama-server")
+            for _ in range(2):
+                store.save_run({
+                    "model": str(p), "config": cfg, "engine": "llama-server",
+                    "peak_rss_mb": base, "ok": True,
+                })
+            predictor._CACHE["fit"] = {"model": "simple", "margin_mb": 0.0,
+                                       "samples": 2, "max_model_mb": 100.0}
+            pred = predictor.predict_peak(info, cfg, conservative=False)
+        self.assertAlmostEqual(pred["point_mb"], base, places=1)
 
     def test_floor_is_enforced(self):
         # Force the statistical model to predict an absurdly small value;
