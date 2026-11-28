@@ -134,7 +134,10 @@ def score_pair(prompt: str, answer: str) -> float | None:
                     stripped = stripped.replace(sep, " ")
             found = re.findall(r"-?\d+(?:[.,]\d+)?", stripped)
             if not found:
-                return float(expression in re.sub(r"\s+", "", text))
+                # An echoed question is not an answer. Only an exact fraction
+                # answer ("1/3") is acceptable with no remaining numbers.
+                return float((not value.is_integer())
+                             and expression in re.sub(r"\s+", "", text))
             if value.is_integer():
                 return float(len(found) == 1
                              and abs(float(found[0].replace(",", "."))

@@ -20,9 +20,10 @@ def _dump(data: dict) -> None:
 
 def _refuse(exc: Exception) -> None:
     reason = str(exc)
-    if "weights" in reason:
-        advice = ("Сама модель больше доступной RAM — контекст не поможет.\n"
-                  "  Возьмите квант поменьше: Q2_K или Q4_K_M вместо Q8_0.")
+    if "weights" in reason or "buffers" in reason:
+        advice = ("Модель/буферы не помещаются — контекст не поможет.\n"
+                  "  Возьмите квант поменьше: Q2_K или Q4_K_M вместо Q8_0;\n"
+                  "  либо закройте другие приложения.")
     else:
         advice = ("Не поместится в доступную RAM.\n"
                   "  Попробуйте --ctx 1024 (или 128) и квант Q4_K_M/Q2_K.")
@@ -307,7 +308,13 @@ def main(argv: list[str] | None = None) -> int:
         from . import dialogue
         if args.action == "save":
             from . import dialogue
-            existing = dialogue.load(args.file) if Path(args.file).is_file() else []
+            existing = []
+            if Path(args.file).is_file():
+                try:
+                    existing = dialogue.load(args.file)
+                except Exception as exc:
+                    print(f"[warning] повреждённый файл контекста ({exc}); "
+                          "создаём новый", file=sys.stderr)
             existing.append({"role": args.role, "content": args.prompt})
             saved = dialogue.save(args.file, existing)
             print(f"[MINERVA] saved {saved} ({len(existing)} messages)")

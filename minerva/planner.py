@@ -53,7 +53,8 @@ def make_plan(info: dict, mem: dict, cpu: dict, *,
         )
     if budget_for_kv_mb <= 0:
         raise MemoryError(
-            f"only {usable_mb:.0f} MB usable for a {info['size_mb']:.0f} MB model"
+            f"buffers/overhead do not fit: {usable_mb:.0f} MB usable after "
+            f"{info['size_mb']:.0f} MB weights; context reduction will not help"
         )
 
     model_ctx = info.get("context_length", 0) or 4096

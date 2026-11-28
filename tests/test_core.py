@@ -70,6 +70,11 @@ class QualityTests(unittest.TestCase):
         for answer in ("2+2=4", "The answer to 2+2 is 4.", "4"):
             self.assertEqual(quality.score_pair(p, answer), 1.0, answer)
 
+    def test_repeated_question_is_not_an_answer(self):
+        p = "What is 2+2? Answer with just the number."
+        for answer in ("2+2", "2+2 = ?", "I don't know what 2+2 is."):
+            self.assertEqual(quality.score_pair(p, answer), 0.0, answer)
+
     def test_unknown_is_none(self):
         self.assertIsNone(quality.score_pair("random unknown question", "hi"))
 
@@ -101,8 +106,16 @@ class AnalyzerTests(unittest.TestCase):
                              "translation", text)
 
     def test_false_translation(self):
-        for text in ("Переводчик на свадьбу", "перевод денег на карту"):
+        for text in ("Переводчик на свадьбу", "перевод денег на карту",
+                     "перевести деньги", "перевести бабушку через дорогу",
+                     "Сделай перевод на карту"):
             self.assertNotEqual(query_analyzer.analyze(
+                text, save=False)["task_type"], "translation", text)
+
+    def test_translation_phrases(self):
+        for text in ("Перевод на английский: кот",
+                     "Перевод с французского нужен"):
+            self.assertEqual(query_analyzer.analyze(
                 text, save=False)["task_type"], "translation", text)
 
     def test_russian_reasoning_verbs(self):
@@ -221,16 +234,6 @@ class RecoveryTests(IsolatedDB):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "m.gguf"
             GgufTests._minimal_gguf(self, p)
-            c = UnifiedController(str(p), max_restarts=1,
-                                  max_session_restarts=2)
-            initial = c.config["ctx"]
-            c.budget.assess = lambda cfg: {
-                "level": "ok", "prediction": {"conservative_mb": 100},
-                "budget_mb": 1000, "risk_ratio": 0.1,
-                "available_mb": 1000, "cores": 8, "cpu_pct": 0,
-                "updated": "",
-            }
-
             class DeadProc:
                 pid = 999999
 
@@ -262,7 +265,17 @@ class RecoveryTests(IsolatedDB):
                 def stop(self):
                     pass
 
-            c.adapter = Adapter()
+            # Inject the adapter: no llama-server binary or engine registry
+            # is needed for this unit test.
+            c = UnifiedController(str(p), max_restarts=1,
+                                  max_session_restarts=2, adapter=Adapter())
+            initial = c.config["ctx"]
+            c.budget.assess = lambda cfg: {
+                "level": "ok", "prediction": {"conservative_mb": 100},
+                "budget_mb": 1000, "risk_ratio": 0.1,
+                "available_mb": 1000, "cores": 8, "cpu_pct": 0,
+                "updated": "",
+            }
             result = c.generate("hi", n_predict=4)
             self.assertTrue(result["ok"])
             self.assertLess(c.config["ctx"], initial)

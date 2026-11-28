@@ -18,7 +18,7 @@ class UnifiedController(AdaptiveController):
                  reserve_mb: int = 256, safety: float = 0.9,
                  max_restarts: int = 2, max_session_restarts: int | None = None,
                  restart_cooldown_s: int = 300, adapt_enabled: bool = True,
-                 lock_config: bool = False):
+                 lock_config: bool = False, adapter=None):
         super().__init__(model, reserve_mb=reserve_mb, safety=safety,
                          max_restarts=max_restarts,
                          max_session_restarts=max_session_restarts,
@@ -26,13 +26,13 @@ class UnifiedController(AdaptiveController):
                          adapt_enabled=adapt_enabled,
                          lock_config=lock_config)
         self.desc = model_catalog.describe(model)
-        if not model_catalog.supports(self.desc, engine):
+        if adapter is None and not model_catalog.supports(self.desc, engine):
             raise ValueError(
                 f"engine {engine} incompatible with {self.desc.get('format')}: "
                 f"available {self.desc['compatible_engines']}"
             )
         self.engine_name = engine
-        self.adapter = engines.get(engine)
+        self.adapter = adapter if adapter is not None else engines.get(engine)
         self.cpu = cpu_manager.CpuManager()
         self.thermal_tracker = thermal.ThermalTracker()
         self.budget = budget.BudgetManager(

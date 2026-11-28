@@ -148,6 +148,7 @@ def load_samples() -> list[dict]:
               "thermal_status": row.get("thermal_status") or ""}
         out.append({
             "model": path, "engine": engine,
+            "base": _simple_base(cache[path], cfg, engine),
             "x": features(cache[path], cfg,
                           row.get("min_available_mb") or 0.0, engine, hw),
             "y": float(row["peak_rss_mb"]),
@@ -223,8 +224,8 @@ def evaluate() -> dict:
         inter = _fit_linear(X, y, interactions=True)
         knn = _fit_knn(X, y)
         median = statistics.median(y)
-        ratios = [yy / max(1.0, sx[1] + sx[3] + 200.0)
-                  for sx, yy in zip(X, y)]
+        ratios = [yy / max(1.0, s["base"])
+                  for s, yy in zip(train, y)]
         calibration = statistics.median(ratios) if ratios else 1.0
 
         def predict_one(s: dict) -> dict[str, float]:
@@ -233,7 +234,7 @@ def evaluate() -> dict:
                 "interaction": _predict_linear(inter, s["x"], interactions=True),
                 "knn": _predict_knn(knn, s["x"]),
                 "constant": median,
-                "simple": (s["x"][1] + s["x"][3] + 200.0) * calibration,
+                "simple": s["base"] * calibration,
             }
 
         for name in names:
@@ -330,8 +331,8 @@ def fit_final(model: str | None = None) -> dict:
     elif model == "knn":
         fit["knn"] = _fit_knn(X, y)
     elif model == "simple":
-        ratios = [yy / max(1.0, sx[1] + sx[3] + 200.0)
-                  for sx, yy in zip(X, y)]
+        ratios = [yy / max(1.0, s["base"])
+                  for s, yy in zip(data, y)]
         fit["calibration"] = statistics.median(ratios)
     else:
         fit["median"] = statistics.median(y)
