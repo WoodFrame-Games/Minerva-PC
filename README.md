@@ -36,7 +36,7 @@ No cgroups, no root, no CUDA/NVIDIA assumptions.
 
 ```bash
 ~/minerva/bin/minerva run ~/models/model.gguf            # no flags needed
-~/minerva/bin/minerva serve ~/models/model.gguf --port 8080
+~/minerva/bin/minerva serve ~/models/model.gguf --port 8080   # слушает только 127.0.0.1
 ~/minerva/bin/minerva doctor
 ~/minerva/bin/minerva context save dialogue.json -p "hello"
 ~/minerva/bin/minerva context prompt dialogue.json -p "next"

@@ -391,7 +391,14 @@ def predict_peak(info: dict, cfg: dict, available_mb: float = 0.0,
     fit = fit_final()
     analytic = analytic_peak(info, cfg, engine)
     if fit["model"] == "simple":
-        point = _simple_predict(info, cfg, engine, fit["calibration"])
+        # Calibration must come from the currently visible measurements, not
+        # from a fit cached against a different database.
+        current = load_samples()
+        ratios = [s["y"] / max(1.0, s["x"][1] + s["x"][3] + 200.0)
+                  for s in current]
+        calibration = (statistics.median(ratios) if ratios
+                       else fit.get("calibration", 1.0))
+        point = _simple_predict(info, cfg, engine, calibration)
     elif (fit["model"] == "analytic"
           or info["size_mb"] > fit.get("max_model_mb", 0) * 1.3):
         # Never extrapolate a small-model statistical model to a much larger model.

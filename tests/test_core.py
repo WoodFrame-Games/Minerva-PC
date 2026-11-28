@@ -63,6 +63,12 @@ class QualityTests(unittest.TestCase):
         p = "What is 1/3? Answer with just the number."
         self.assertEqual(quality.score_pair(p, "0.33"), 0.0)
         self.assertEqual(quality.score_pair(p, "1/3"), 1.0)
+        self.assertEqual(quality.score_pair(p, "1/3 is 0.5"), 0.0)
+
+    def test_echoed_expression(self):
+        p = "What is 2+2? Answer with just the number."
+        for answer in ("2+2=4", "The answer to 2+2 is 4.", "4"):
+            self.assertEqual(quality.score_pair(p, answer), 1.0, answer)
 
     def test_unknown_is_none(self):
         self.assertIsNone(quality.score_pair("random unknown question", "hi"))
@@ -88,7 +94,9 @@ class AnalyzerTests(unittest.TestCase):
 
     def test_translate_russian(self):
         for text in ("Переведи hello на русский",
-                     "Сделай перевод на английский"):
+                     "Сделай перевод на английский",
+                     "Нужен перевод этого текста",
+                     "Можешь перевести это"):
             self.assertEqual(query_analyzer.analyze(text, save=False)["task_type"],
                              "translation", text)
 
@@ -154,12 +162,14 @@ class SlidingWindowTests(IsolatedDB):
         cfg = {"model": str(p), "ctx": 4096, "kv_dtype": "f16",
                "mmap": False, "threads": 4}
         predictor._CACHE.clear()
-        pred = predictor.predict_peak(info, cfg, conservative=False)
+        kv = gguf.kv_mb(info, 4096, "f16")
         est = planner.estimate_rss_mb(info, 4096, "f16")
-        # Both budgets use the same full-context KV term; the predictor may
-        # add engine overhead, so its point estimate must not be below the
-        # simple model weights + KV estimate.
-        self.assertGreaterEqual(pred["point_mb"], info["size_mb"])
+        self.assertAlmostEqual(
+            est, info["size_mb"] + kv + planner.COMPUTE_OVERHEAD_MB, places=1)
+        self.assertAlmostEqual(
+            predictor._kv_mb_effective(info, 4096, "f16"), kv, places=2)
+        pred = predictor.predict_peak(info, cfg, conservative=False)
+        self.assertGreaterEqual(pred["point_mb"], info["size_mb"] + kv)
 
 
 class GgufTests(unittest.TestCase):
@@ -203,6 +213,60 @@ class SchedulerTests(unittest.TestCase):
             rss_mb = 500.0
         s = memory_scheduler.MemoryScheduler()
         self.assertEqual(s.headroom_mb([H()]), s.budget_mb)
+
+
+class RecoveryTests(IsolatedDB):
+    def test_killed_engine_restarts_smaller_ctx(self):
+        from minerva.unified_controller import UnifiedController
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "m.gguf"
+            GgufTests._minimal_gguf(self, p)
+            c = UnifiedController(str(p), max_restarts=1,
+                                  max_session_restarts=2)
+            initial = c.config["ctx"]
+            c.budget.assess = lambda cfg: {
+                "level": "ok", "prediction": {"conservative_mb": 100},
+                "budget_mb": 1000, "risk_ratio": 0.1,
+                "available_mb": 1000, "cores": 8, "cpu_pct": 0,
+                "updated": "",
+            }
+
+            class DeadProc:
+                pid = 999999
+
+                def poll(self):
+                    return 9
+
+            class ServerStub:
+                proc = DeadProc()
+
+            class Adapter:
+                server = ServerStub()
+                proc = None
+                binary = "stub"
+                calls = 0
+
+                def start(self, cfg):
+                    pass
+
+                def generate(self, prompt, n_predict=32, stream=True):
+                    Adapter.calls += 1
+                    if Adapter.calls == 1:
+                        raise OSError("engine process killed")
+                    return {"content": "ok", "ok": True, "tps": 10.0,
+                            "rss_mb": 100.0, "hwm_mb": 100.0,
+                            "vpeak_mb": 1000.0, "ttft_s": 0.1,
+                            "prefill_ms": 10.0, "decode_ms": 20.0,
+                            "load_s": 0.1}
+
+                def stop(self):
+                    pass
+
+            c.adapter = Adapter()
+            result = c.generate("hi", n_predict=4)
+            self.assertTrue(result["ok"])
+            self.assertLess(c.config["ctx"], initial)
+            c.close()
 
 
 class StoreTests(IsolatedDB):

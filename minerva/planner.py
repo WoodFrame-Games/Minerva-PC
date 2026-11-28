@@ -46,6 +46,11 @@ def make_plan(info: dict, mem: dict, cpu: dict, *,
     """Build an adaptive llama.cpp configuration for the current RAM state."""
     usable_mb = max(0.0, (mem.get("available_mb", 0) - reserve_mb) * safety)
     budget_for_kv_mb = usable_mb - info["size_mb"] - overhead_mb
+    if info["size_mb"] >= usable_mb:
+        raise MemoryError(
+            f"weights {info['size_mb']:.0f} MB alone exceed usable "
+            f"{usable_mb:.0f} MB: context size cannot help"
+        )
     if budget_for_kv_mb <= 0:
         raise MemoryError(
             f"only {usable_mb:.0f} MB usable for a {info['size_mb']:.0f} MB model"

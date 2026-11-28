@@ -15,8 +15,8 @@ PATTERNS = [
     ]),
     ("translation", [
         r"\b(translate|translation|translat)\b",
-        r"(?<!\w)переведи(?:те)?\b",
-        r"сделай перевод", r"перевод на\b", r"перевод с\b",
+        r"(?<!\w)переведи(?:те)?\b", r"(?<!\w)перевести\b",
+        r"нужен перевод", r"можешь перевести", r"сделай перевод",
     ]),
     ("summarization", [
         r"(?<!\w)(summary|summar|summarize|summarization|tl;dr|outline)",

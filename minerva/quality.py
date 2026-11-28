@@ -120,26 +120,33 @@ def score_pair(prompt: str, answer: str) -> float | None:
     reported as a failed answer. Arithmetic prompts are evaluated generically.
     """
     text = (answer or "").lower()
-    for case_prompt, keywords in list(CASES) + dataset(300):
-        if case_prompt == prompt:
-            return float(any(_has_token(text, k) for k in keywords))
     m = _ARITH.search(prompt or "")
     if m:
         value = _safe_expr(m.group(1))
         if value is not None:
-            found = re.findall(r"-?\d+(?:[.,]\d+)?", text)
+            # Drop the echoed question expression: "2+2=4" and
+            # "The answer to 2+2 is 4." must read as a single answer.
+            expression = re.sub(r"\s+", "", m.group(1))
+            stripped = text.replace(expression, " ")
+            for sep in re.findall(r"[0-9+\-*/().\s]+", text):
+                compact = re.sub(r"\s+", "", sep)
+                if compact == expression:
+                    stripped = stripped.replace(sep, " ")
+            found = re.findall(r"-?\d+(?:[.,]\d+)?", stripped)
+            if not found:
+                return float(expression in re.sub(r"\s+", "", text))
             if value.is_integer():
                 return float(len(found) == 1
                              and abs(float(found[0].replace(",", "."))
                                      - value) < 1e-9)
-            # Non-integer result: accept the exact fraction or a decimal
-            # written with full precision, never a rounded 0.33 for 1/3.
-            fraction = re.sub(r"\s+", "", m.group(1))
-            if fraction in text:
+            if expression in stripped:
                 return 1.0
             return float(len(found) == 1
                          and abs(float(found[0].replace(",", "."))
                                  - value) < 1e-6)
+    for case_prompt, keywords in list(CASES) + dataset(300):
+        if case_prompt == prompt:
+            return float(any(_has_token(text, k) for k in keywords))
     return None
 
 

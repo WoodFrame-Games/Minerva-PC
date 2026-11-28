@@ -39,7 +39,8 @@ def main() -> None:
     history: list[dict] = []
     with open(out, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["turn", "rss_mb", "ttft_s", "tps", "pressure", "ok"])
+        w.writerow(["turn", "rss_mb", "ttft_s", "predicted_n", "tps",
+                    "pressure_mb", "ok"])
         for turn in range(TURNS):
             if turn == 2:
                 extra = hog(200, 30)
@@ -56,8 +57,11 @@ def main() -> None:
             try:
                 r = srv.chat(full, 12, stream=True)
                 m = srv.metrics()
-                w.writerow([turn, m["rss_mb"], r["ttft_s"], r["predicted_n"],
-                            bool(extra and extra.poll() is None), True])
+                predicted = r.get("predicted_n") or 0
+                tps = round(predicted / max(
+                    0.001, (r.get("predicted_ms") or 1) / 1000), 2)
+                w.writerow([turn, m["rss_mb"], r["ttft_s"], predicted, tps,
+                            200 if extra and extra.poll() is None else 0, True])
                 history.append({"role": "user", "content": question})
                 history.append({"role": "assistant",
                                 "content": r.get("content", "")})

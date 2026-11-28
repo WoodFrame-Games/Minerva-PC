@@ -19,13 +19,14 @@ def _dump(data: dict) -> None:
 
 
 def _refuse(exc: Exception) -> None:
-    print(
-        "Не поместится в доступную RAM.\n"
-        "  Возьмите контекст поменьше: --ctx 1024\n"
-        "  или квант поменьше: Q2_K / Q4_K_M вместо Q8_0.\n"
-        f"  Причина: {exc}",
-        file=sys.stderr,
-    )
+    reason = str(exc)
+    if "weights" in reason:
+        advice = ("Сама модель больше доступной RAM — контекст не поможет.\n"
+                  "  Возьмите квант поменьше: Q2_K или Q4_K_M вместо Q8_0.")
+    else:
+        advice = ("Не поместится в доступную RAM.\n"
+                  "  Попробуйте --ctx 1024 (или 128) и квант Q4_K_M/Q2_K.")
+    print(f"{advice}\n  Причина: {reason}", file=sys.stderr)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -82,7 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("model", nargs="?", default=DEFAULT_MODEL)
     sv.add_argument("--ctx", type=int, default=2048)
     sv.add_argument("--port", type=int, default=8080)
-    sv.add_argument("--host", default="0.0.0.0")
+    sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--kv", choices=planner.KV_CHOICES, default="auto")
     sv.add_argument("--threads", type=int, default=None)
 
@@ -92,6 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
     ctx.add_argument("action", choices=["save", "load", "prompt"])
     ctx.add_argument("file", nargs="?", default=str(config.HOME / "dialogue.json"))
     ctx.add_argument("-p", "--prompt", default="")
+    ctx.add_argument("--role", choices=["user", "assistant"], default="user")
 
     sub.add_parser("share", help="create a sanitized measurements report")
 
@@ -304,9 +306,11 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "context":
         from . import dialogue
         if args.action == "save":
-            msg = {"role": "user", "content": args.prompt}
-            saved = dialogue.save(args.file, [msg])
-            print(f"[MINERVA] saved {saved}")
+            from . import dialogue
+            existing = dialogue.load(args.file) if Path(args.file).is_file() else []
+            existing.append({"role": args.role, "content": args.prompt})
+            saved = dialogue.save(args.file, existing)
+            print(f"[MINERVA] saved {saved} ({len(existing)} messages)")
         elif args.action == "load":
             _dump(dialogue.load(args.file))
         else:
@@ -343,8 +347,18 @@ def main(argv: list[str] | None = None) -> int:
         except (MemoryError, ValueError) as exc:
             _refuse(exc)
             return 2
+        binary = device.llama_bin("llama-server")
+        if not Path(binary).is_file():
+            print(f"[error] llama-server не найден: {binary}\n"
+                  "  Установите: bash ~/minerva/build_llama.sh "
+                  "или pkg install llama-cpp", file=sys.stderr)
+            return 2
+        if args.host not in ("127.0.0.1", "localhost", "::1"):
+            print("[warning] сервер слушает не только loopback: "
+                  "убедитесь, что порт не доступен из общего Wi-Fi",
+                  file=sys.stderr)
         flags = planner.to_server_flags(cfg, port=args.port, host=args.host)
-        cmd = [device.llama_bin("llama-server")] + flags
+        cmd = [binary] + flags
         print(f"[MINERVA] chat endpoint: http://{args.host}:{args.port}/v1/chat/completions",
               file=sys.stderr)
         print(f"[MINERVA] flags: {' '.join(flags)}", file=sys.stderr)
