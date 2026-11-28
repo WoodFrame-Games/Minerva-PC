@@ -20,14 +20,22 @@ CASES: list[tuple[str, list[str]]] = [
 
 
 def _has_token(text: str, keyword: str) -> bool:
-    """Boundary-aware match: '4' must not be accepted inside '42'."""
+    """Match numeric answers exactly, and word stems with inflections.
+
+    '4' must not match '42'; 'москв' must match 'Москва'; 'вод' must match
+    'вода'; 'scatter' must match 'scattering'. Short words (<4 chars) keep
+    strict boundaries so 'cat' does not match 'catfish'.
+    """
+    text = (text or "").lower()
     token = keyword.strip().lower()
     if not token:
         return False
     if token.replace(".", "", 1).isdigit():
         pattern = r"(?<!\d)" + re.escape(token) + r"(?!\d)"
-    else:
+    elif len(token) < 4 and not any("\u0400" <= c <= "\u04ff" for c in token):
         pattern = r"(?<!\w)" + re.escape(token) + r"(?!\w)"
+    else:
+        pattern = r"(?<!\w)" + re.escape(token) + r"\w*"
     return bool(re.search(pattern, text))
 
 
@@ -39,24 +47,35 @@ def score_answer(answer: str) -> tuple[float, list[bool]]:
     return (sum(hits) / len(hits) if hits else 0.0), hits
 
 
-def score_pair(prompt: str, answer: str) -> float:
-    """Score ONE prompt against ITS OWN expected tokens (boundary-aware)."""
+_ARITH = re.compile(
+    r"what is\s+(-?\d+)\s*([+\-*/])\s*(-?\d+)", re.IGNORECASE
+)
+
+
+def score_pair(prompt: str, answer: str) -> float | None:
+    """Score ONE prompt against ITS OWN expected tokens.
+
+    Returns None when the prompt is unknown - an unknown prompt must not be
+    reported as a failed answer. Arithmetic prompts are evaluated generically.
+    """
     text = (answer or "").lower()
     for case_prompt, keywords in list(CASES) + dataset(300):
         if case_prompt == prompt:
             return float(any(_has_token(text, k) for k in keywords))
-    return 0.0
+    m = _ARITH.search(prompt or "")
+    if m:
+        a, op, b = int(m.group(1)), m.group(2), int(m.group(3))
+        value = {"+": a + b, "-": a - b, "*": a * b,
+                 "/": a / b if b else None}[op]
+        if value is not None:
+            token = str(int(value)) if float(value).is_integer() else str(value)
+            return float(_has_token(text, token))
+    return None
 
 
-def score_run(run: dict) -> float:
-    """Score one prompt/answer pair against its own expected keywords."""
-    prompt = run.get("prompt", "")
-    answer = (run.get("answer") or "").lower()
-    for case_prompt, keywords in CASES:
-        if case_prompt == prompt:
-            return float(any(keyword.lower() in answer for keyword in keywords))
-    value, _ = score_answer(run.get("answer", ""))
-    return round(value, 3)
+def score_run(run: dict) -> float | None:
+    """Score one run; None means no known expected answer for its prompt."""
+    return score_pair(run.get("prompt", ""), run.get("answer", ""))
 
 
 def prompts() -> list[str]:

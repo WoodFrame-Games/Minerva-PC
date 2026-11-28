@@ -16,8 +16,9 @@ class QualityRouter:
     @staticmethod
     def acceptable(score: float | None, score_kind: str,
                    analysis: dict) -> bool:
-        if score is None:
-            return False
+        if score is None or score_kind == "unknown":
+            # No known expected answer: do not treat this as a failure.
+            return True
         threshold = QualityRouter.threshold(analysis)
         # Heuristic keyword scores cannot fully prove quality; require a
         # slightly higher bar before trusting them.

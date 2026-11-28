@@ -15,7 +15,8 @@ class Cascade:
     @staticmethod
     def _score(prompt: str, answer: str) -> tuple[float, str]:
         # Only a boundary-aware keyword probe is available locally.
-        return quality.score_pair(prompt, answer), "heuristic"
+        score = quality.score_pair(prompt, answer)
+        return score, ("heuristic" if score is not None else "unknown")
 
     def run(self, prompt: str, *, engine: str = "llama-server",
             analysis: dict | None = None) -> dict:

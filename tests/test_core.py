@@ -1,5 +1,6 @@
-"""Stdlib unittest suite - no external dependencies."""
-import os
+"""Stdlib unittest suite - no model files and no user database required."""
+import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -11,56 +12,96 @@ from minerva import (config, gguf, hardware, memory_scheduler, predictor,
                      quality, query_analyzer, store)
 
 
+class IsolatedDB(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_db = store.DB_PATH
+        store.DB_PATH = Path(self._tmp.name) / "test.db"
+        predictor._CACHE.clear()
+
+    def tearDown(self):
+        store.DB_PATH = self._old_db
+        self._tmp.cleanup()
+        predictor._CACHE.clear()
+
+
 class QualityTests(unittest.TestCase):
-    def test_boundary_match(self):
+    def test_numeric_boundary(self):
         self.assertFalse(quality._has_token("42", "4"))
         self.assertTrue(quality._has_token("The answer is 4.", "4"))
+
+    def test_stems_and_inflections(self):
+        self.assertTrue(quality._has_token("Москва", "москв"))
+        self.assertTrue(quality._has_token("вода", "вод"))
+        self.assertTrue(quality._has_token("Голубой", "голуб"))
+        self.assertTrue(quality._has_token("Rayleigh scattering", "scatter"))
+
+    def test_short_word_boundary(self):
         self.assertFalse(quality._has_token("catfish", "cat"))
 
-    def test_prompt_specific(self):
-        prompt = "What is 2+2? Answer with just the number."
-        self.assertEqual(quality.score_pair(prompt, "4"), 1.0)
-        self.assertEqual(quality.score_pair(prompt, "42"), 0.0)
+    def test_unknown_is_none(self):
+        self.assertIsNone(quality.score_pair("random unknown question", "hi"))
+
+    def test_arithmetic_generic(self):
+        self.assertEqual(
+            quality.score_pair("What is 12+7? Answer with just the number.",
+                               "19"), 1.0)
+        self.assertEqual(
+            quality.score_pair("What is 12+7? Answer with just the number.",
+                               "42"), 0.0)
 
 
 class AnalyzerTests(unittest.TestCase):
-    def test_summarize_not_coding(self):
-        a = query_analyzer.analyze("Summarize this paragraph briefly", save=False)
-        self.assertEqual(a["task_type"], "summarization")
+    def test_summary_variants(self):
+        for text in ("Summarize this", "summary please", "Summarization task"):
+            self.assertEqual(query_analyzer.analyze(text, save=False)["task_type"],
+                             "summarization", text)
 
-    def test_fix_alone_not_coding(self):
-        a = query_analyzer.analyze("fix this (please)", save=False)
-        self.assertNotEqual(a["task_type"], "coding")
+    def test_code_fragment(self):
+        a = query_analyzer.analyze("x = foo(1); print(x)", save=False)
+        self.assertEqual(a["task_type"], "coding")
 
     def test_translate_russian(self):
         a = query_analyzer.analyze("Переведи hello на русский", save=False)
         self.assertEqual(a["task_type"], "translation")
 
+    def test_fix_alone_not_coding(self):
+        a = query_analyzer.analyze("fix this (please)", save=False)
+        self.assertNotEqual(a["task_type"], "coding")
+
 
 class GgufTests(unittest.TestCase):
-    def test_missing_file_type(self):
-        fake = {"architecture": "x", "context_length": 128, "embedding_length": 64,
-                "attention.head_count": 4, "attention.head_count_kv": 4,
-                "block_count": 2}
-        # gguf.analyze reads files; test the enum mask directly instead.
-        raw = None
-        ft = (int(raw) & ~gguf.FTYPE_GUESSED) if raw is not None else None
-        self.assertIsNone(ft)
-        self.assertEqual(gguf.FILE_TYPES.get(ft, "unknown"), "unknown")
+    def _minimal_gguf(self, path: Path):
+        key = "general.architecture".encode()
+        value = b"test"
+        with open(path, "wb") as fh:
+            fh.write(b"GGUF")
+            fh.write(struct.pack("<I", 3))
+            fh.write(struct.pack("<Q", 0))  # tensors
+            fh.write(struct.pack("<Q", 1))  # kv pairs
+            fh.write(struct.pack("<Q", len(key)) + key)
+            fh.write(struct.pack("<I", 8))  # string
+            fh.write(struct.pack("<Q", len(value)) + value)
 
-    def test_value_dim_keys(self):
-        self.assertIn("sliding_window", gguf.analyze(
-            str(config.MODELS_DIR / "SmolLM2-135M-Instruct-Q4_K_M.gguf")
-        ))
+    def test_missing_file_type(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "minimal.gguf"
+            self._minimal_gguf(p)
+            info = gguf.analyze(p)
+        self.assertEqual(info["quant"], "unknown")
+        self.assertEqual(info["architecture"], "test")
+        self.assertIn("sliding_window", info)
 
 
 class HardwareTests(unittest.TestCase):
     def test_arm_codes(self):
-        self.assertEqual(hardware.PART_NAMES["0xd4d"], "Cortex-A715")
-        self.assertEqual(hardware.PART_NAMES["0xd46"], "Cortex-A510")
-        self.assertEqual(hardware.PART_NAMES["0xd4e"], "Cortex-X3")
-        self.assertEqual(hardware.PART_NAMES["0xd82"], "Cortex-X4")
-        self.assertEqual(hardware.PART_NAMES["0xd85"], "Cortex-X925")
+        expected = {
+            "0xd4d": "Cortex-A715", "0xd46": "Cortex-A510",
+            "0xd4e": "Cortex-X3", "0xd82": "Cortex-X4",
+            "0xd85": "Cortex-X925",
+        }
+        for code, name in expected.items():
+            self.assertEqual(hardware.PART_NAMES[code], name)
 
 
 class SchedulerTests(unittest.TestCase):
@@ -72,26 +113,51 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(s.headroom_mb([H()]), s.budget_mb)
 
 
-class StoreTests(unittest.TestCase):
+class StoreTests(IsolatedDB):
     def test_unknown_thermal(self):
-        old = store.DB_PATH
-        with tempfile.TemporaryDirectory() as d:
-            store.DB_PATH = Path(d) / "t.db"
-            rid = store.save_run({"model": "x", "ok": True})
-            row = store.query("SELECT thermal_status FROM runs WHERE id=?",
-                              (rid,))[0]
-            self.assertEqual(row["thermal_status"], "")
-        store.DB_PATH = old
+        rid = store.save_run({"model": "x", "ok": True})
+        row = store.query("SELECT thermal_status FROM runs WHERE id=?", (rid,))[0]
+        self.assertEqual(row["thermal_status"], "")
 
 
-class PredictorTests(unittest.TestCase):
-    def test_floor(self):
-        info = {"size_mb": 3000.0, "params_b": 3.0, "layers": 4,
-                "kv_heads": 2, "head_dim": 64, "kv_per_token_bytes_f16": 1024,
+class PredictorTests(IsolatedDB):
+    def _sparse_gguf(self, path: Path, size_mb: float = 100.0):
+        key = "general.architecture".encode()
+        value = b"test"
+        with open(path, "wb") as fh:
+            fh.write(b"GGUF")
+            fh.write(struct.pack("<I", 3))
+            fh.write(struct.pack("<Q", 0))
+            fh.write(struct.pack("<Q", 1))
+            fh.write(struct.pack("<Q", len(key)) + key)
+            fh.write(struct.pack("<I", 8))
+            fh.write(struct.pack("<Q", len(value)) + value)
+            fh.truncate(int(size_mb * 1024 * 1024))
+
+    def test_floor_with_statistics(self):
+        models = []
+        for name in ("a.gguf", "b.gguf"):
+            path = Path(self._tmp.name) / name
+            self._sparse_gguf(path)
+            models.append(str(path))
+            for i in range(8):
+                store.save_run({
+                    "model": str(path),
+                    "config": {"model": str(path), "ctx": 512,
+                               "kv_dtype": "f16", "mmap": False,
+                               "threads": 2},
+                    "peak_rss_mb": 250.0 + i, "ok": True,
+                })
+        # 120 MB is only 1.2x the largest training model, so the statistical
+        # branch (not the analytic fallback) must run and apply the floor.
+        info = {"size_mb": 120.0, "params_b": 0.12, "layers": 4,
+                "kv_heads": 2, "head_dim": 64,
+                "kv_per_token_bytes_f16": 1024,
                 "kv_per_token_bytes_q8_0": 512}
         p = predictor.predict_peak(info, {"ctx": 512, "kv_dtype": "f16",
                                           "mmap": False})
-        self.assertGreaterEqual(p["point_mb"], 3032.0)
+        self.assertNotEqual(p["model"], "analytic")
+        self.assertGreaterEqual(p["point_mb"], 152.0)
 
 
 if __name__ == "__main__":

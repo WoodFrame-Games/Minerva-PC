@@ -62,7 +62,8 @@ class Orchestrator:
             latency = round(time.monotonic() - t0, 2)
             answer = r.get("content") or r.get("answer") or ""
             from . import quality
-            score, kind = quality.score_pair(prompt, answer), "heuristic"
+            score = quality.score_pair(prompt, answer)
+            kind = "heuristic" if score is not None else "unknown"
             m = r.get("metrics", {})
             task_matcher.record(
                 analysis["query_hash"], analysis["task_type"], model, engine,

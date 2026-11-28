@@ -5,20 +5,31 @@ import hashlib
 import re
 
 
-PATTERNS = {
-    "coding": (r"\b(code|python|function|bug|compile|sql|javascript|"
-               r"class |def |import |implement|regex|api)\b",
-               r"\b(?:fix|error)\b.*\b(code|bug|function|script|program)\b",
-               r"\n\s{2,}"),
-    "translation": (r"\b(translate|translation|перевед|перевод|переведи|"
-                    r"переведи|translat)\b",),
-    "summarization": (r"\b(summar|summarize|tl;dr|кратко|резюме|"
-                      r"перескажи|outline)\b",),
-    "extraction": (r"\b(extract|list all|find the|how many|who is|what is the "
-                   r"capital|извлеки|найди|список)\b",),
-    "reasoning": (r"\b(why|explain|compare|prove|solve|step by step|if .*then|"
-                  r"почему|объясни|сравни|реши|докажи)\b",),
-}
+PATTERNS = [
+    ("coding", [
+        r"\b(code|python|function|bug|compile|sql|javascript|class |def |import |implement|regex|api)\b",
+        r"\b(?:fix|error)\b.*\b(code|bug|function|script|program)\b",
+        r"\w+\s*=\s*\w+\s*\(",
+        r"\bprint\s*\(",
+        r"\n\s{2,}",
+    ]),
+    ("translation", [
+        r"\b(translate|translation|translat)\b",
+        r"перевед",
+    ]),
+    ("summarization", [
+        r"(?<!\w)(summary|summar|summarize|summarization|tl;dr|outline)",
+        r"кратко", r"резюме", r"перескажи",
+    ]),
+    ("extraction", [
+        r"\b(extract|list all|find the|how many|who is|what is the capital)\b",
+        r"извлеки", r"найди", r"список",
+    ]),
+    ("reasoning", [
+        r"\b(why|explain|compare|prove|solve|step by step)\b",
+        r"почему", r"объясни", r"сравни", r"реши", r"докажи",
+    ]),
+]
 
 
 def query_hash(text: str) -> str:
@@ -28,7 +39,7 @@ def query_hash(text: str) -> str:
 def analyze(text: str, *, save: bool = True) -> dict:
     lower = (text or "").lower()
     task_type = "general_chat"
-    for name, patterns in PATTERNS.items():
+    for name, patterns in PATTERNS:
         if any(re.search(p, lower) for p in patterns):
             task_type = name
             break

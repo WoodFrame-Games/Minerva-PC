@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
 MINERVA_HOME="${MINERVA_HOME:-$HOME/minerva}"
-PIN="${LLAMA_CPP_COMMIT:-e087c6c}"
+PIN="${LLAMA_CPP_COMMIT:-e087c6c4e7bf6b773a6d3cf6c5bdd41fa6d9e2c1}"
 cd "$MINERVA_HOME"
 
 if ! command -v cmake >/dev/null 2>&1; then

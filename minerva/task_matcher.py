@@ -23,6 +23,11 @@ def profiles(task_type: str | None = None) -> dict:
     rows = store.query("SELECT * FROM task_results")
     grouped: dict[tuple[str, str], list[dict]] = {}
     for r in rows:
+        # Invalidated (old broken scoring) rows must never penalize a model.
+        if r["score_kind"] not in ("objective", "heuristic"):
+            continue
+        if r["score"] is None:
+            continue
         if task_type and r["task_type"] != task_type:
             continue
         grouped.setdefault((r["task_type"], r["model"]), []).append(r)

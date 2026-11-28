@@ -53,6 +53,9 @@ class UnifiedController(AdaptiveController):
             self.monitor = monitor.ResourceMonitor(
                 pid, interval=0.1, history=True
             ).start()
+        # Rebase after our own engine load so it is not mistaken for
+        # external memory pressure.
+        self.baseline_available_mb = monitor.monitor_command()["available_mb"]
         self._event("info", f"{self.engine_name} started", self.config)
 
     def _stop(self) -> None:

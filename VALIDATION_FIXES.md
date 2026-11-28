@@ -43,6 +43,22 @@
 | 36 | прокси без аутентификации | fixed | `connect_proxy.py` удалён из репозитория |
 | 37 | сложность > выигрыша | documented | README: слои опциональны, базовый путь `analyze`/`run` |
 
+## Второй раунд (после повторного разбора)
+
+| Пункт | Статус | Исправление |
+|-------|--------|-------------|
+| build_llama.sh короткий хеш | fixed | полный 40-значный `e087c6c4e7bf6b773a6d3cf6c5bdd41fa6d9e2c1` |
+| Сломанные основы qualitatively | fixed | `_has_token`: кириллица и слова ≥4 символов сопоставляются по префиксу; «Москва», «вода», «Голубой», «scattering» проходят |
+| Неизвестный запрос = 0 | fixed | `score_pair()` возвращает `None`, `score_kind=unknown` не вызывает retry |
+| 6 арифметических запросов роутера | fixed | generic arithmetic fallback в `score_pair` |
+| Тесты на чистой машине | fixed | 14 тестов, синтетические GGUF во временной директории, никаких `~/models` или рабочей БД |
+| test_missing_file_type | fixed | теперь парсит реально созданный минимальный GGUF без `general.file_type` |
+| test_floor | fixed | statistical branch с 2×8 записями; проверяет физический floor |
+| summary/Summarization/код | fixed | PATTERNS переписаны, `x = foo(1); print(x)` → coding |
+| memory_pressure у прямого контроллера | fixed | baseline пересчитывается в `_start()` после загрузки движка |
+| obsolete scores штрафуют | fixed | `task_matcher.profiles()` пропускает `invalidated` и `score=None` |
+| VALIDATION7 старые цифры | documented | старые медианы объявлены невалидными, добавлен свежий прогон после исправления |
+
 ## Проверка
 
 ```bash
