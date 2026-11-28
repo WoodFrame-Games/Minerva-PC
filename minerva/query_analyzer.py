@@ -1,0 +1,60 @@
+"""Stage 7.0/1: deterministic pre-inference query analysis (no model calls)."""
+from __future__ import annotations
+
+import hashlib
+import re
+
+
+PATTERNS = {
+    "coding": (r"\b(code|python|function|bug|compile|python|sql|javascript|"
+               r"class |def |import |error|fix|implement|regex|api)\b",
+               r"[{}();=<>]|\n\s{2,}"),
+    "translation": (r"\b(translate|translation|перевед|перевод)\b",),
+    "summarization": (r"\b(summar|tl;dr|кратко|резюме|перескажи|outline)\b",),
+    "extraction": (r"\b(extract|list all|find the|how many|who is|what is the "
+                   r"capital|извлеки|найди|список)\b",),
+    "reasoning": (r"\b(why|explain|compare|prove|solve|step by step|if .*then|"
+                  r"почему|объясни|сравни|реши|докажи)\b",),
+}
+
+
+def query_hash(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def analyze(text: str, *, save: bool = True) -> dict:
+    lower = (text or "").lower()
+    task_type = "general_chat"
+    for name, patterns in PATTERNS.items():
+        if any(re.search(p, lower) for p in patterns):
+            task_type = name
+            break
+    words = len(re.findall(r"\w+", text or ""))
+    context_tokens = max(1, int(len(text or "") / 4))
+    numbers = len(re.findall(r"\d+", text or ""))
+    multistep = len(re.findall(r"\band\b|\bthen\b|\n|\?|;", lower))
+    complexity = round(min(1.0, 0.12 + words / 220 + numbers * 0.02
+                           + multistep * 0.035), 3)
+    requirements = {
+        "min_quality": {
+            "extraction": 0.75, "translation": 0.75, "summarization": 0.7,
+            "reasoning": 0.85, "coding": 0.85, "general_chat": 0.6,
+        }[task_type],
+        "max_latency_s": 8.0 if complexity < 0.5 else 20.0,
+        "prefer_low_ram": task_type in ("extraction", "summarization"),
+        "needs_steps": task_type == "reasoning",
+    }
+    result = {
+        "query_hash": query_hash(text),
+        "task_type": task_type,
+        "complexity": complexity,
+        "word_count": words,
+        "context_tokens": context_tokens,
+        "requirements": requirements,
+        "method": "deterministic_rules",
+        "note": "heuristic analysis; no LLM is called for routing",
+    }
+    if save:
+        from . import store
+        store.save_query_metrics(result["query_hash"], result)
+    return result

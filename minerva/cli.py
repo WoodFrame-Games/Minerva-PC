@@ -132,6 +132,15 @@ def build_parser() -> argparse.ArgumentParser:
                     default="lru")
     v6.add_argument("--duration", type=int, default=300)
     v6.add_argument("--limit", type=int, default=40)
+
+    v7 = sub.add_parser("v7", help="MINERVA 7.0 inference intelligence")
+    v7.add_argument("mode", choices=["analyze", "route", "run", "optimize",
+                                     "compare", "report"])
+    v7.add_argument("-p", "--prompt", default="What is 12+7? Answer briefly.")
+    v7.add_argument("--engine", default="llama-server")
+    v7.add_argument("--mode", dest="run_mode", default="routed",
+                    choices=["direct", "routed", "cascade"])
+    v7.add_argument("--limit", type=int, default=40)
     return p
 
 
@@ -458,6 +467,39 @@ def main(argv: list[str] | None = None) -> int:
                         (args.limit,)):
                     print(json.dumps(r, ensure_ascii=False)[:240])
         manager.close_all()
+        return 0
+
+    if cmd == "v7":
+        from . import (orchestrator, query_analyzer, routing_optimizer,
+                       router, validation7)
+        mode = args.mode
+        if mode == "analyze":
+            _dump(query_analyzer.analyze(args.prompt))
+        elif mode == "route":
+            analysis = query_analyzer.analyze(args.prompt)
+            r = router.ModelRouter().route(args.prompt, engine=args.engine,
+                                           analysis=analysis)
+            _dump({"selected": r["selected"]["model"],
+                   "score": r["selected"]["score"],
+                   "analysis": analysis,
+                   "alternatives": [a["model"] for a in r["alternatives"]]})
+        elif mode == "run":
+            orch = orchestrator.Orchestrator()
+            result = orch.run(args.prompt, mode=args.run_mode,
+                              engine=args.engine)
+            print(result.get("content") or result.get("answer")
+                  or result.get("error"))
+            _dump({k: result.get(k) for k in
+                   ("mode", "model", "score", "attempts", "latency_s",
+                    "fallback_rate")})
+            orch.close()
+            return 0 if result.get("ok") else 1
+        elif mode == "optimize":
+            _dump(routing_optimizer.RoutingOptimizer().apply())
+        elif mode == "compare":
+            validation7.compare()
+        elif mode == "report":
+            validation7.report(args.limit)
         return 0
 
     return 2

@@ -221,3 +221,25 @@ All raw results are in `~/minerva/minerva.db` (`probes`, `plans`, `runs`,
 `validation`, `metrics3`, `events`, `engines`, `cross_runs`,
 `hardware_profiles`, `thermal_metrics`, `runtime_profiles`,
 `lifecycle_events`, `model_usage`, `memory_schedule`, `model_registry`).
+
+## MINERVA 7.0 — inference intelligence
+
+Deterministic query analysis, model routing from measured results,
+quality-aware retries, bounded cascade inference and offline routing-policy
+evaluation. See `VALIDATION7.md`.
+
+```bash
+M=~/minerva/bin/minerva
+$M v7 analyze -p "Explain why the sky is blue step by step"
+$M v7 route -p "What is 12+7? Answer with just the number."
+$M v7 run --mode routed -p "What is 12+7? Answer with just the number."
+$M v7 run --mode cascade -p "What is 12+7? Answer with just the number."
+$M v7 optimize
+$M v7 compare
+$M v7 report
+```
+
+New modules: `query_analyzer.py`, `router.py`, `task_matcher.py`,
+`quality_router.py`, `cascade.py`, `orchestrator.py`, `routing_optimizer.py`,
+`validation7.py`. New SQLite tables: `query_metrics`, `routing_decisions`,
+`task_results`, `routing_profiles`.

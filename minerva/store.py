@@ -75,6 +75,50 @@ def init_db() -> None:
                 config TEXT NOT NULL,
                 metrics TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS query_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                query_hash TEXT NOT NULL,
+                task_type TEXT NOT NULL,
+                complexity REAL NOT NULL,
+                context_tokens INTEGER NOT NULL,
+                requirements TEXT NOT NULL,
+                analysis TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS routing_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                query_hash TEXT NOT NULL,
+                selected_model TEXT NOT NULL,
+                engine TEXT NOT NULL,
+                score REAL NOT NULL,
+                reasons TEXT NOT NULL,
+                alternatives TEXT NOT NULL,
+                fallback_used INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS task_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                query_hash TEXT NOT NULL,
+                task_type TEXT NOT NULL,
+                model TEXT NOT NULL,
+                engine TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                score REAL,
+                score_kind TEXT NOT NULL,
+                latency_s REAL,
+                rss_mb REAL,
+                tps REAL,
+                answer TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS routing_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                name TEXT NOT NULL,
+                policy TEXT NOT NULL,
+                offline_eval TEXT NOT NULL,
+                active INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS lifecycle_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts TEXT NOT NULL,
@@ -203,6 +247,74 @@ def init_db() -> None:
                         con.execute(
                             f"ALTER TABLE {table} ADD COLUMN {col} {decl}"
                         )
+
+
+def save_query_metrics(query_hash: str, analysis: dict) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            """INSERT INTO query_metrics
+               (ts, query_hash, task_type, complexity, context_tokens,
+                requirements, analysis) VALUES (?,?,?,?,?,?,?)""",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             query_hash, analysis.get("task_type", "general"),
+             float(analysis.get("complexity", 0.0)),
+             int(analysis.get("context_tokens", 0)),
+             json.dumps(analysis.get("requirements", {}), ensure_ascii=False),
+             json.dumps(analysis, ensure_ascii=False)),
+        )
+        return cur.lastrowid
+
+
+def save_routing(query_hash: str, selected_model: str, engine: str,
+                 score: float, reasons: dict, alternatives: list,
+                 fallback_used: bool = False) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            """INSERT INTO routing_decisions
+               (ts, query_hash, selected_model, engine, score, reasons,
+                alternatives, fallback_used) VALUES (?,?,?,?,?,?,?,?)""",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             query_hash, selected_model, engine, float(score),
+             json.dumps(reasons, ensure_ascii=False),
+             json.dumps(alternatives, ensure_ascii=False),
+             int(bool(fallback_used))),
+        )
+        return cur.lastrowid
+
+
+def save_task_result(query_hash: str, task_type: str, model: str,
+                     engine: str, stage: str, score: float | None,
+                     score_kind: str, latency_s: float | None,
+                     rss_mb: float | None, tps: float | None,
+                     answer: str) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            """INSERT INTO task_results
+               (ts, query_hash, task_type, model, engine, stage, score,
+                score_kind, latency_s, rss_mb, tps, answer)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             query_hash, task_type, model, engine, stage, score, score_kind,
+             latency_s, rss_mb, tps, answer[:2000]),
+        )
+        return cur.lastrowid
+
+
+def save_routing_profile(name: str, policy: dict,
+                         offline_eval: dict, active: bool = False) -> int:
+    init_db()
+    with connect() as con:
+        cur = con.execute(
+            """INSERT INTO routing_profiles
+               (ts, name, policy, offline_eval, active) VALUES (?,?,?,?,?)""",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             name, json.dumps(policy, ensure_ascii=False),
+             json.dumps(offline_eval, ensure_ascii=False), int(bool(active))),
+        )
+        return cur.lastrowid
 
 
 def save_lifecycle(model: str, from_state: str, to_state: str,
