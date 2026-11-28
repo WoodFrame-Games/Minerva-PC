@@ -77,7 +77,8 @@ class QualityTests(unittest.TestCase):
 
     def test_fraction_phrased_answer(self):
         p = "What is 1/3? Answer with just the number."
-        for answer in ("The answer is 1/3", "It is 1/3."):
+        for answer in ("The answer is 1/3", "It is 1/3.",
+                       "It's 1/3", "Ответ: 1/3"):
             self.assertEqual(quality.score_pair(p, answer), 1.0, answer)
 
     def test_fraction_echo_is_not_an_answer(self):
@@ -130,7 +131,11 @@ class AnalyzerTests(unittest.TestCase):
                      "Сделай перевод на украинский",
                      "Перевод на арабский",
                      "Переведи, пожалуйста, это", "Переведи: hello",
-                     "Переведи.", "Нужен перевод"):
+                     "Переведи.", "Нужен перевод", "Переведите это",
+                     "Переведи на английский: у меня нет денег",
+                     "Переведи это предложение про бабушку",
+                     "Переведи текст о средствах защиты",
+                     "Переведи слово переводчик на английский"):
             self.assertEqual(query_analyzer.analyze(
                 text, save=False)["task_type"], "translation", text)
 
@@ -139,7 +144,9 @@ class AnalyzerTests(unittest.TestCase):
                      "Нужен перевод денег на карту",
                      "Нужно перевести бабушку через дорогу",
                      "Переведи мне деньги на карту", "Переведи 500 рублей",
-                     "Дай перевод денег", "Нужен перевод средств"):
+                     "Дай перевод денег", "Нужен перевод средств",
+                     "Перевод на другую работу", "Перевод на удалёнку",
+                     "перевести часы на зимнее время"):
             self.assertNotEqual(query_analyzer.analyze(
                 text, save=False)["task_type"], "translation", text)
 
@@ -260,11 +267,18 @@ class DialogueTests(unittest.TestCase):
             p.write_text(json.dumps({"title": "my data", "k": 1,
                                      "messages": []}), encoding="utf-8")
             dialogue.save(p, [{"role": "user", "content": "hi"}],
-                          title="my data", k=1)
+                          {"title": "my data", "k": 1})
             raw = json.loads(p.read_text(encoding="utf-8"))
         self.assertEqual(raw["title"], "my data")
         self.assertEqual(raw["k"], 1)
         self.assertEqual(len(raw["messages"]), 1)
+
+    def test_path_field_does_not_collide(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "ctx.json"
+            dialogue.save(p, [], {"path": "keep-me"})
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(raw["path"], "keep-me")
 
 
 class RecoveryTests(IsolatedDB):

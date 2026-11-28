@@ -127,14 +127,13 @@ def score_pair(prompt: str, answer: str) -> float | None:
             # Drop the echoed question expression: "2+2=4" and
             # "The answer to 2+2 is 4." must read as a single answer.
             expression = re.sub(r"\s+", "", m.group(1))
-            bare = re.sub(
-                r"^(?:the answer is|answer:|it is|this is|result is)\s*",
-                "", text.strip(),
-            ).rstrip(".")
-            if (not value.is_integer()
-                    and not any(c.isalpha() or c in "=?!," for c in bare)
-                    and re.sub(r"\s+", "", bare) == expression):
-                return 1.0
+            if not value.is_integer():
+                # Any leading phrase is fine as long as the fraction is the
+                # last numeric token: "It's 1/3", "Ответ: 1/3", "The answer
+                # is 1/3". Echoed questions put text after the fraction.
+                tail = re.search(re.escape(expression) + r"[.\s]*$", text)
+                if tail and not re.search(r"\d", text[:tail.start()]):
+                    return 1.0
             stripped = text.replace(expression, " ")
             for sep in re.findall(r"[0-9+\-*/().\s]+", text):
                 compact = re.sub(r"\s+", "", sep)

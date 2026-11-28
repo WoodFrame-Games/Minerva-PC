@@ -338,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"[warning] чужой/повреждённый файл сохранён как "
                           f"{backup}", file=sys.stderr)
             existing.append({"role": args.role, "content": args.prompt})
-            saved = dialogue.save(args.file, existing, **extra)
+            saved = dialogue.save(args.file, existing, extra)
             print(f"[MINERVA] saved {saved} ({len(existing)} messages)")
         else:
             path = Path(args.file)

@@ -5,11 +5,16 @@ import json
 from pathlib import Path
 
 
-def save(path: str | Path, messages: list[dict], **extra) -> Path:
-    """Write messages while preserving any other top-level fields."""
+def save(path: str | Path, messages: list[dict],
+         extra: dict | None = None) -> Path:
+    """Write messages while preserving other top-level fields.
+
+    `extra` is a dict argument (not **kwargs) so a field named `path` cannot
+    collide with the file path parameter.
+    """
     p = Path(path).expanduser()
     p.parent.mkdir(parents=True, exist_ok=True)
-    payload = dict(extra)
+    payload = dict(extra or {})
     payload["messages"] = messages
     p.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                  encoding="utf-8")
