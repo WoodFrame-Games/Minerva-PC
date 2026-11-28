@@ -111,12 +111,17 @@ def analyze(path: str | Path) -> dict:
     head_count = int(kv.get(p + "attention.head_count", 1) or 1)
     kv_heads = int(kv.get(p + "attention.head_count_kv", head_count) or head_count)
     head_dim = int(kv.get(p + "attention.key_length", 0) or 0)
+    value_dim = int(kv.get(p + "attention.value_length", 0) or 0)
+    if not head_dim:
+        head_dim = value_dim
     if not head_dim and head_count:
         head_dim = int(kv.get(p + "embedding_length", head_count)) // head_count
+    sliding_window = int(kv.get(p + "attention.sliding_window", 0) or 0)
 
     layers = int(kv.get(p + "block_count", 0) or 0)
     ctx = int(kv.get(p + "context_length", 0) or 0)
-    file_type = int(kv.get("general.file_type", -1)) & ~FTYPE_GUESSED
+    raw_ftype = kv.get("general.file_type")
+    file_type = (int(raw_ftype) & ~FTYPE_GUESSED) if raw_ftype is not None else None
     size_mb = round(path.stat().st_size / 1024 / 1024, 1)
 
     return {
@@ -124,7 +129,7 @@ def analyze(path: str | Path) -> dict:
         "size_mb": size_mb,
         "gguf_version": version,
         "architecture": arch,
-        "quant": FILE_TYPES.get(file_type, str(file_type)),
+        "quant": FILE_TYPES.get(file_type, "unknown"),
         "file_type": file_type,
         "params": param_count,
         "params_b": round(param_count / 1e9, 3),
@@ -136,6 +141,8 @@ def analyze(path: str | Path) -> dict:
         "head_dim": head_dim,
         "feed_forward_length": int(kv.get(p + "feed_forward_length", 0) or 0),
         "rope_dimension_count": int(kv.get(p + "rope.dimension_count", 0) or 0),
+        "sliding_window": sliding_window,
+        "value_head_dim": value_dim,
         "tensor_count": tensor_count,
         "kv_per_token_bytes_f16": kv_bytes(info={
             "layers": layers, "kv_heads": kv_heads, "head_dim": head_dim

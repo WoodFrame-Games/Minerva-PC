@@ -11,13 +11,13 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import engines, store
+from . import config, engines, store
 
 PART_NAMES = {
     "0xd05": "Cortex-A55", "0xd41": "Cortex-A78", "0xd07": "Cortex-A57",
     "0xd08": "Cortex-A72", "0xd09": "Cortex-A73", "0xd0a": "Cortex-A75",
     "0xd4d": "Cortex-A715", "0xd46": "Cortex-A510", "0xd4e": "Cortex-X3",
-    "0x51": "Cortex-X4", "0x802": "Cortex-X925",
+    "0xd82": "Cortex-X4", "0xd85": "Cortex-X925",
 }
 
 
@@ -113,7 +113,7 @@ def frequencies() -> dict:
 
 def accelerators() -> dict:
     """Detected runtime backends. Presence of a GPU node is NOT usability."""
-    build = Path.home() / "minerva" / "llama.cpp" / "build" / "bin"
+    build = config.BUILD_DIR / "bin"
     backend_libs = sorted(p.name for p in build.glob("libggml-*.so"))
     gpu_nodes = sorted(glob.glob("/dev/dri/*") + glob.glob("/dev/kgsl*"))
     usable = []

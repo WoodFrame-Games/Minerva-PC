@@ -6,6 +6,8 @@ case-insensitively; a case passes if any keyword is present.
 """
 from __future__ import annotations
 
+import re
+
 CASES: list[tuple[str, list[str]]] = [
     ("What is 2+2? Answer with just the number.", ["4"]),
     ("What is the capital of France? Answer with one word.", ["paris"]),
@@ -17,21 +19,32 @@ CASES: list[tuple[str, list[str]]] = [
 ]
 
 
+def _has_token(text: str, keyword: str) -> bool:
+    """Boundary-aware match: '4' must not be accepted inside '42'."""
+    token = keyword.strip().lower()
+    if not token:
+        return False
+    if token.replace(".", "", 1).isdigit():
+        pattern = r"(?<!\d)" + re.escape(token) + r"(?!\d)"
+    else:
+        pattern = r"(?<!\w)" + re.escape(token) + r"(?!\w)"
+    return bool(re.search(pattern, text))
+
+
 def score_answer(answer: str) -> tuple[float, list[bool]]:
+    """Deprecated aggregate probe; kept for old experiments only."""
     text = (answer or "").lower()
-    hits = [any(k.lower() in text for k in keywords) for _, keywords in CASES]
+    hits = [any(_has_token(text, k) for k in keywords)
+            for _, keywords in CASES]
     return (sum(hits) / len(hits) if hits else 0.0), hits
 
 
 def score_pair(prompt: str, answer: str) -> float:
-    """Score a single prompt/answer pair against its own expected keywords."""
+    """Score ONE prompt against ITS OWN expected tokens (boundary-aware)."""
     text = (answer or "").lower()
-    for case_prompt, keywords in CASES:
+    for case_prompt, keywords in list(CASES) + dataset(300):
         if case_prompt == prompt:
-            return float(any(keyword.lower() in text for keyword in keywords))
-    for case_prompt, keywords in dataset(300):
-        if case_prompt == prompt:
-            return float(any(keyword.lower() in text for keyword in keywords))
+            return float(any(_has_token(text, k) for k in keywords))
     return 0.0
 
 

@@ -35,7 +35,8 @@ def _num(text: str) -> float | None:
 
 def online_cores() -> int:
     try:
-        text = open("/sys/devices/system/cpu/online", encoding="utf-8").read().strip()
+        with open("/sys/devices/system/cpu/online", encoding="utf-8") as fh:
+            text = fh.read().strip()
         count = 0
         for part in text.split(","):
             if "-" in part:

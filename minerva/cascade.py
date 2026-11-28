@@ -13,9 +13,9 @@ class Cascade:
         self.max_stages = max_stages
 
     @staticmethod
-    def _score(answer: str) -> tuple[float, str]:
-        # Only a keyword probe is available locally; label it explicitly.
-        return quality.score_answer(answer)[0], "heuristic"
+    def _score(prompt: str, answer: str) -> tuple[float, str]:
+        # Only a boundary-aware keyword probe is available locally.
+        return quality.score_pair(prompt, answer), "heuristic"
 
     def run(self, prompt: str, *, engine: str = "llama-server",
             analysis: dict | None = None) -> dict:
@@ -44,7 +44,7 @@ class Cascade:
             try:
                 result = self.manager.generate(model, current_prompt,
                                                n_predict=32, engine=engine)
-            except (MemoryError, RuntimeError) as exc:
+            except Exception as exc:
                 alt = self.qrouter.escalation(
                     prompt, engine=engine, analysis=analysis,
                     exclude=used, attempt=stage,
@@ -64,7 +64,7 @@ class Cascade:
                     break
             latency = round(time.monotonic() - t0, 2)
             answer = result.get("content") or result.get("answer") or ""
-            score, kind = self._score(answer)
+            score, kind = self._score(prompt, answer)
             m = result.get("metrics", {})
             task_matcher.record(
                 analysis["query_hash"], analysis["task_type"], model, engine,

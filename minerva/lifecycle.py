@@ -84,15 +84,21 @@ class LifecycleManager:
 
             self._transition(handle, "loading", "scheduled",
                              {"engine": engine, "ctx": ctx})
-            controller = UnifiedController(model, engine=engine)
-            controller.config = cfg
             try:
+                controller = UnifiedController(model, engine=engine)
+                controller.config = cfg
                 started = time.monotonic()
                 controller._start()
                 handle.load_s = round(time.monotonic() - started, 2)
                 handle.controller = controller
                 handle.engine = engine
                 handle.rss_mb = decision["check"]["needed_mb"]
+                # Rebase: our own model load is not external memory pressure.
+                from . import monitor
+                stable_available = monitor.monitor_command()["available_mb"]
+                for h in self.handles.values():
+                    if h.controller:
+                        h.controller.baseline_available_mb = stable_available
                 self._transition(handle, "ready", "loaded",
                                  {"load_s": handle.load_s})
                 store.save_usage(model, engine, "load", handle.load_s,

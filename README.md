@@ -86,9 +86,20 @@ $M report
 | Stock llama.cpp (ctx 32768, f16 KV, mmap) | 2680.1 MB | 7.25 | 1.00 |
 | MINERVA (ctx 2048, f16 KV, `-lm none`, FA) | **1189.2 MB** | **8.15** | **1.00** |
 
-- **RAM: -1490.9 MB (-55.6%)**
-- **Speed: +0.90 t/s (+12.4%)**
-- **Quality: unchanged (6/6)**
+- **RAM: -1490.9 MB (-55.6%)** in this run
+- Speed: +0.90 t/s (+12.4%) in this run; across runs the delta ranged
+  **-32% … +38%** (CPU hotplug/thermal), so this is NOT a guaranteed speedup
+- Quality: unchanged (6/6)
+
+Caveat: the RAM saving mixes two effects - `-lm none` (removes duplicate
+weight mapping) and the context reduction 32768 → 2048 (smaller KV cache).
+They must not be attributed to a single flag. The 0.85 mmap surcharge in the
+analytic predictor was calibrated on Qwen2.5 measurements only and is a
+conservative heuristic, not a universal constant.
+
+Architecture note: MINERVA has accumulated several orchestration layers on top
+of a core win that mostly comes from one flag (`-lm none`) plus context sizing.
+The layers are optional; `minerva run` / `analyze` remain the simple path.
 
 Quantization comparison under the MINERVA policy (4 prompts):
 

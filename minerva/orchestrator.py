@@ -52,7 +52,7 @@ class Orchestrator:
             try:
                 r = self.manager.generate(model, prompt, n_predict=32,
                                           engine=engine)
-            except (MemoryError, RuntimeError) as exc:
+            except Exception as exc:
                 fallback = next((m for m in alternatives if m not in used), None)
                 if fallback is None or attempt >= self.qrouter.max_retries:
                     return {"ok": False, "error": str(exc), "mode": mode,
@@ -62,7 +62,7 @@ class Orchestrator:
             latency = round(time.monotonic() - t0, 2)
             answer = r.get("content") or r.get("answer") or ""
             from . import quality
-            score, kind = quality.score_answer(answer)[0], "heuristic"
+            score, kind = quality.score_pair(prompt, answer), "heuristic"
             m = r.get("metrics", {})
             task_matcher.record(
                 analysis["query_hash"], analysis["task_type"], model, engine,

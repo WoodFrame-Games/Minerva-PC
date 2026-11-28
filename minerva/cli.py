@@ -7,9 +7,10 @@ import os
 import sys
 from pathlib import Path
 
-from . import __version__, experiments, gguf, planner, probe as device, runner, store
+from . import (__version__, config, experiments, gguf, planner,
+               probe as device, runner, store)
 
-DEFAULT_MODEL = str(Path.home() / "models" / "qwen2.5-1.5b-instruct-Q4_K_M.gguf")
+DEFAULT_MODEL = str(config.MODELS_DIR / "qwen2.5-1.5b-instruct-Q4_K_M.gguf")
 
 
 def _dump(data: dict) -> None:
@@ -199,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             result = runner.run(cfg, args.prompt, bin_path=bin_path,
                                 n_predict=args.n)
-        print(result["answer"])
+        print(result.get("answer") or result.get("content") or "")
         print(f"[metrics] gen={result['gen_tps']} t/s "
               f"peak_rss={result['peak_rss_mb']} MB "
               f"elapsed={result['elapsed_s']} s", file=sys.stderr)
@@ -482,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
             _dump({"selected": r["selected"]["model"],
                    "score": r["selected"]["score"],
                    "analysis": analysis,
-                   "alternatives": [a["model"] for a in r["alternatives"]]})
+                   "alternatives": r["alternatives"]})
         elif mode == "run":
             orch = orchestrator.Orchestrator()
             result = orch.run(args.prompt, mode=args.run_mode,

@@ -6,11 +6,14 @@ import re
 
 
 PATTERNS = {
-    "coding": (r"\b(code|python|function|bug|compile|python|sql|javascript|"
-               r"class |def |import |error|fix|implement|regex|api)\b",
-               r"[{}();=<>]|\n\s{2,}"),
-    "translation": (r"\b(translate|translation|перевед|перевод)\b",),
-    "summarization": (r"\b(summar|tl;dr|кратко|резюме|перескажи|outline)\b",),
+    "coding": (r"\b(code|python|function|bug|compile|sql|javascript|"
+               r"class |def |import |implement|regex|api)\b",
+               r"\b(?:fix|error)\b.*\b(code|bug|function|script|program)\b",
+               r"\n\s{2,}"),
+    "translation": (r"\b(translate|translation|перевед|перевод|переведи|"
+                    r"переведи|translat)\b",),
+    "summarization": (r"\b(summar|summarize|tl;dr|кратко|резюме|"
+                      r"перескажи|outline)\b",),
     "extraction": (r"\b(extract|list all|find the|how many|who is|what is the "
                    r"capital|извлеки|найди|список)\b",),
     "reasoning": (r"\b(why|explain|compare|prove|solve|step by step|if .*then|"

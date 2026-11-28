@@ -32,6 +32,8 @@ class MemoryScheduler:
 
     @staticmethod
     def resident_mb(handles: list) -> float:
+        # Informational only. MemAvailable already includes these processes;
+        # subtracting them again would double-count resident models.
         return sum(
             float(getattr(h, "rss_mb", 0) or 0)
             for h in handles
@@ -39,7 +41,7 @@ class MemoryScheduler:
         )
 
     def headroom_mb(self, handles: list) -> float:
-        return self.budget_mb - self.resident_mb(handles)
+        return self.budget_mb
 
     def can_load(self, desc: dict, cfg: dict, engine: str,
                  handles: list) -> dict:

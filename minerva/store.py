@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timezone
-from pathlib import Path
 
-DB_PATH = Path.home() / "minerva" / "minerva.db"
+from . import config
+
+DB_PATH = config.DB_PATH
 
 
 def connect() -> sqlite3.Connection:
@@ -230,6 +231,16 @@ def init_db() -> None:
             );
             """
         )
+        # One-time migration: heuristic scores recorded before 7.0 were
+        # computed against unrelated prompts and must not train routing.
+        with connect() as con:
+            version = con.execute("PRAGMA user_version").fetchone()[0]
+            if version < 7:
+                con.execute(
+                    "UPDATE task_results SET score=NULL, "
+                    "score_kind='invalidated' WHERE score_kind='heuristic'"
+                )
+                con.execute("PRAGMA user_version=7")
         # Backward-compatible additive migrations (4.0).
         with connect() as con:
             for table in ("runs", "metrics3"):
@@ -487,7 +498,7 @@ def save_run(data: dict, quality: float | None = None,
             hardware = {
                 "cores": snap.get("core_count") or 0,
                 "freq_mhz": freq if isinstance(freq, (int, float)) else 0,
-                "thermal_status": "normal",
+                "thermal_status": "",  # not measured; do not invent "normal"
             }
         except Exception:
             hardware = {}
@@ -581,8 +592,11 @@ def save_validation(section: str, label: str, model: str, config: dict,
 
 def query(sql: str, params: tuple = ()) -> list[dict]:
     init_db()
-    with connect() as con:
+    con = connect()
+    try:
         return [dict(row) for row in con.execute(sql, params).fetchall()]
+    finally:
+        con.close()
 
 
 def latest_summary(limit: int = 30) -> list[dict]:

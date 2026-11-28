@@ -1,28 +1,26 @@
 #!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
-cd "$HOME/minerva"
+MINERVA_HOME="${MINERVA_HOME:-$HOME/minerva}"
+PIN="${LLAMA_CPP_COMMIT:-e087c6c}"
+cd "$MINERVA_HOME"
+
 if ! command -v cmake >/dev/null 2>&1; then
   pkg install -y cmake
 fi
 if [ ! -d llama.cpp/.git ]; then
   git clone --depth 1 https://github.com/ggml-org/llama.cpp.git llama.cpp
 fi
-# Android/bionic crashes in static destructors after llama.cpp teardown.
-# Use _exit in the local launcher only; this is not an upstream patch.
-if ! grep -q '_exit(rc)' llama.cpp/tools/cli/main.cpp; then
-  cat > llama.cpp/tools/cli/main.cpp <<'EOF'
-#include <cstdio>
-#include <unistd.h>
 
-int llama_cli(int argc, char ** argv);
+# Pin the third-party source instead of tracking upstream HEAD.
+git -C llama.cpp fetch --depth 1 origin "$PIN"
+git -C llama.cpp reset --hard "$PIN"
 
-int main(int argc, char ** argv) {
-    int rc = llama_cli(argc, argv);
-    std::fflush(nullptr);
-    _exit(rc);
-}
-EOF
+# Local-only patch: avoid bionic static-destructor segfault on exit.
+PATCH_FILE="$MINERVA_HOME/patches/llama_cli_exit.patch"
+if git -C llama.cpp apply --check "$PATCH_FILE" 2>/dev/null; then
+  git -C llama.cpp apply "$PATCH_FILE"
 fi
+
 CFLAGS_ARM="-march=armv8.2-a+fp16+dotprod"
 rm -rf llama.cpp/build
 cmake -S llama.cpp -B llama.cpp/build \
@@ -36,5 +34,5 @@ cmake -S llama.cpp -B llama.cpp/build \
   -DGGML_OPENCL=OFF \
   -DGGML_VULKAN=OFF
 cmake --build llama.cpp/build -j8 --target llama-cli llama-server
-echo "BUILD_OK"
+echo "BUILD_OK (llama.cpp pinned at $PIN)"
 ls -lh llama.cpp/build/bin/llama-cli llama.cpp/build/bin/llama-server

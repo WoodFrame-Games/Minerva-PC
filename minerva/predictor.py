@@ -169,7 +169,7 @@ def evaluate() -> dict:
     data = load_samples()
     groups: dict[tuple[str, str], list[dict]] = {}
     for s in data:
-        groups.setdefault((s["model"], s.get("engine", "llama-server")), []).append(s)
+        groups.setdefault(s["model"], []).append(s)
     if len(groups) < 2:
         # Fresh install: no measurements yet. Report an empty evaluation and
         # let the caller fall back to the analytic estimator (see fit_final).
@@ -363,7 +363,12 @@ def predict_peak(info: dict, cfg: dict, available_mb: float = 0.0,
         statistical = (_predict_with(
             fit, features(info, cfg, available_mb, engine, hw))
             + kv_delta_mb(info, cfg, fit["ref_ctx"]))
-        point = max(statistical, analytic * 0.7)
+        # Physical floor: weights + KV + minimal buffers. Never claim that a
+        # model can fit in less memory than its own tensors require.
+        kv = gguf.kv_mb(info, int(cfg.get("ctx", 2048) or 2048),
+                        cfg.get("kv_dtype", "f16"))
+        floor = info["size_mb"] + kv + 32.0
+        point = max(statistical, floor)
     value = point + fit["margin_mb"] if conservative else point
     return {
         "point_mb": round(point, 1),
@@ -412,7 +417,7 @@ def evaluate_performance() -> dict:
     data = load_perf_samples()
     groups: dict[tuple[str, str], list[dict]] = {}
     for s in data:
-        groups.setdefault((s["model"], s["engine"]), []).append(s)
+        groups.setdefault(s["model"], []).append(s)
     if len(groups) < 2:
         return {"samples": len(data), "groups": len(groups),
                 "best": "insufficient_data", "aggregate": {}}

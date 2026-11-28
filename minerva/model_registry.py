@@ -4,9 +4,9 @@ from __future__ import annotations
 import statistics
 from pathlib import Path
 
-from . import model_catalog, store
+from . import config, model_catalog, store
 
-MODELS_DIR = Path.home() / "models"
+MODELS_DIR = config.MODELS_DIR
 
 
 def discover(directory: str | Path | None = None, *, save: bool = True) -> dict:

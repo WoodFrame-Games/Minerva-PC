@@ -16,8 +16,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import config
+
 HOME = Path.home()
-MINERVA_DIR = HOME / "minerva"
+MINERVA_DIR = config.HOME
 RESERVE_MB = 256  # Android + Termux + shell must stay alive
 
 
@@ -109,7 +111,7 @@ def tools() -> dict:
 
 def llama_bin(name: str = "llama-cli") -> str:
     """Prefer the locally built ARM64 binary over the Termux package one."""
-    built = MINERVA_DIR / "llama.cpp" / "build" / "bin" / name
+    built = Path(config.claude_bin(name))
     if built.is_file() and os.access(built, os.X_OK):
         return str(built)
     return shutil.which(name) or name

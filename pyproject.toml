@@ -1,0 +1,25 @@
+[project]
+name = "minerva"
+version = "7.0.0"
+description = "Adaptive LLM memory and workload management for Android/Termux"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+authors = [{ name = "WoodFrame-Games" }]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+minerva = "minerva.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["minerva", "minerva.engines"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

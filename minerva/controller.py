@@ -182,6 +182,7 @@ class AdaptiveController:
         errors = 0
         hw = self._hardware_context()
         self.restarts = 0  # per-request budget; total_restarts keeps history
+        self._can_restart()  # recover session budget *before* this request
         if not self.preflight():
             result = {"ok": False, "answer": "", "error": "unsafe configuration",
                       "prompt": prompt}
@@ -246,6 +247,10 @@ class AdaptiveController:
                 if (attempt >= self.max_restarts
                         or self.total_restarts >= self.max_session_restarts):
                     self._can_restart()  # journal the active limit once
+                    break
+                if self.lock_config:
+                    self._event("error",
+                                "config locked: refusing cheaper config")
                     break
                 self.config = self._recommend(force_cheaper=True)
                 if not self._bump_restart("request retry"):

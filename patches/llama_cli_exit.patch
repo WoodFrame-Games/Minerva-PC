@@ -1,0 +1,15 @@
+--- a/tools/cli/main.cpp
++++ b/tools/cli/main.cpp
+@@ -1,5 +1,11 @@
++#include <cstdio>
++#include <unistd.h>
++
+ int llama_cli(int argc, char ** argv);
+ 
+ int main(int argc, char ** argv) {
+-    return llama_cli(argc, argv);
++    int rc = llama_cli(argc, argv);
++    std::fflush(nullptr);
++    // Android/bionic can crash in static destructors after teardown.
++    _exit(rc);
+ }

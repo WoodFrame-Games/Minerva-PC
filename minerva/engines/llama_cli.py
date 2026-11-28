@@ -30,11 +30,12 @@ class LlamaCliAdapter(EngineAdapter):
         return {
             "content": r.get("answer", ""), "ok": bool(r.get("ok")),
             "ttft_s": None,
-            "prefill_ms": (1000 * (len(prompt.split()) / max(
-                0.001, r["prompt_tps"])) if r.get("prompt_tps") else None),
-            "decode_ms": (1000 * (n_predict / max(
-                0.001, r["gen_tps"])) if r.get("gen_tps") else None),
-            "predicted_n": n_predict, "prompt_n": len(prompt.split()),
+            # llama-cli does not expose true prefill/decode timings. Never
+            # present word-count-derived values as measurements.
+            "prefill_ms": None, "decode_ms": None,
+            "timings_measured": False,
+            "estimate_prompt_tps": r.get("prompt_tps"),
+            "predicted_n": None, "prompt_n": None,
             "tps": r.get("gen_tps"), "wall_s": r.get("elapsed_s"),
             "load_s": r.get("elapsed_s"),
             "rss_mb": r.get("peak_rss_mb"), "hwm_mb": r.get("peak_hwm_mb"),

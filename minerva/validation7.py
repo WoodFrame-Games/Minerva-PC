@@ -33,18 +33,17 @@ UNFAMILIAR = [
 
 
 def _score(answer: str, expected: list[str], kind: str) -> float:
+    from .quality import _has_token
     text = (answer or "").lower()
-    if kind == "objective":
-        return float(any(e in text for e in expected))
-    return float(any(e.lower() in text for e in expected))
+    return float(any(_has_token(text, e) for e in expected))
 
 
 def compare(*, modes=("direct", "routed", "cascade"),
             include_unfamiliar: bool = True) -> dict:
-    cases = [(p, e, "objective") for p, e in OBJECTIVE]
-    cases += [(p, e, "heuristic") for p, e in HEURISTIC]
+    cases = [(p, e, "objective", False) for p, e in OBJECTIVE]
+    cases += [(p, e, "heuristic", False) for p, e in HEURISTIC]
     if include_unfamiliar:
-        cases += [(p, e, "objective" if "number" in p else "heuristic")
+        cases += [(p, e, "objective" if "number" in p else "heuristic", True)
                   for p, e in UNFAMILIAR]
     results = {}
     for mode in modes:
@@ -52,8 +51,16 @@ def compare(*, modes=("direct", "routed", "cascade"),
         rows = []
         t0 = time.monotonic()
         try:
-            for prompt, expected, kind in cases:
+            for prompt, expected, kind, is_unfamiliar in cases:
                 r = orch.run(prompt, mode=mode)
+                if is_unfamiliar:
+                    # Unfamiliar probes must never train routing profiles.
+                    from . import query_analyzer
+                    h = query_analyzer.query_hash(prompt)
+                    with store.connect() as con:
+                        con.execute(
+                            "DELETE FROM task_results WHERE query_hash=?", (h,)
+                        )
                 answer = r.get("content") or r.get("answer") or ""
                 score = _score(answer, expected, kind)
                 rows.append({

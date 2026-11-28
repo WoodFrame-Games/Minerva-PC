@@ -19,3 +19,7 @@ select4.json
 autotune5.json
 hw5.json
 autotune5b.json
+
+# Local results and debugging helpers
+minerva.db
+connect_proxy.py

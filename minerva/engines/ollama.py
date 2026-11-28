@@ -56,10 +56,15 @@ class OllamaAdapter(EngineAdapter):
         self.model_tag = "minerva-" + Path(model).stem
         modelfile = Path.home() / "minerva" / "Modelfile"
         modelfile.write_text(f"FROM {model}\n", encoding="utf-8")
-        subprocess.run(
+        created = subprocess.run(
             [self.binary, "create", self.model_tag, "-f", str(modelfile)],
-            capture_output=True, timeout=600,
+            capture_output=True, text=True, timeout=600,
         )
+        if created.returncode != 0:
+            raise RuntimeError(
+                f"ollama create failed ({created.returncode}): "
+                f"{(created.stderr or created.stdout).strip()[:300]}"
+            )
 
     def generate(self, prompt: str, n_predict: int = 32,
                  stream: bool = True) -> dict:

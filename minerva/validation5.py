@@ -99,13 +99,13 @@ def compare_static_adaptive(model: str, *, engine: str = "llama-server",
         try:
             for prompt in cases:
                 for _ in range(repeats):
-                    r = ctrl.generate(prompt, n_predict=16, stream=False)
                     used_configs.append({
                         "ctx": ctrl.config.get("ctx"),
                         "kv": ctrl.config.get("kv_dtype"),
                         "threads": ctrl.config.get("threads"),
                         "batch": ctrl.config.get("batch"),
                     })
+                    r = ctrl.generate(prompt, n_predict=16, stream=False)
                     if r.get("ok"):
                         rows.append(r["metrics"])
         finally:
