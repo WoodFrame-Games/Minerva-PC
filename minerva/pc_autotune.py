@@ -71,6 +71,35 @@ class Candidate:
                 f"lm={'mmap' if self.mmap else 'none'} ({self.why})")
 
 
+def cached_candidate(model: str) -> Candidate | None:
+    """The measured plan for this model on this host, if one is stored
+    (magnitude's tuning records, one row per model+host)."""
+    try:
+        rows = store.query(
+            "SELECT config FROM runtime_profiles WHERE model = ? AND "
+            "device = 'windows-pc' ORDER BY id DESC LIMIT 1", (model,))
+    except Exception:
+        return None
+    if not rows:
+        return None
+    cfg = rows[0].get("config")
+    if not isinstance(cfg, dict):
+        return None
+    accepted = cfg.get("accepted") or {}
+    label = accepted.get("label", "")
+    ctx = accepted.get("ctx")
+    if not ctx:
+        return None
+    kv = accepted.get("kv", "f16")
+    threads = accepted.get("threads") or 8
+    return Candidate(
+        ctx, kv, mmap=bool(accepted.get("mmap", False)),
+        batch=accepted.get("batch") or min(512, ctx),
+        ubatch=accepted.get("ubatch") or min(128, max(32, ctx // 4)),
+        threads=threads, gpu=accepted.get("gpu_layers") or 0,
+        why=f"cached plan ({label})")
+
+
 def build_ladder(info: dict, cores: int, *, threads: int | None = None,
                  max_ctx: int = 2048, gpu: bool = False) -> list[Candidate]:
     """Quality-first ladder: cheapest-RAM first, floor last.
@@ -82,16 +111,35 @@ def build_ladder(info: dict, cores: int, *, threads: int | None = None,
     ladder: list[Candidate] = []
     if gpu:
         # Offload leaves system RAM almost untouched - first rungs when a
-        # discrete GPU exists. gpu=999 = every layer offloaded.
-        for ctx, why in ((max_ctx, "gpu full offload"),
-                         (max(128, max_ctx // 4), "gpu + minimal ctx")):
-            for kv in ("f16", "q8_0"):
+        # discrete GPU exists. Layer count fits the adapter's FREE VRAM
+        # (magnitude's device-room planning; this llama.cpp build refuses
+        # a user-forced -ngl 999 over budget), so the GPU branch spans
+        # full, fitted and zero offload instead of a fixed 999.
+        free_vram = None
+        used = sysinfo.gpu_used_mb()
+        adapters = sysinfo.gpu_adapters_registry()
+        if used is not None and adapters:
+            free_vram = max(0.0, sum(a["dedicated_mb"] for a in adapters)
+                            - used - 1200)
+        layers_fit = None
+        if info.get("layers") and free_vram:
+            layers_fit = int(free_vram / (info["size_mb"]
+                                          / max(1, info["layers"])))
+        variants = [999]
+        if layers_fit:
+            variants.append(max(1, layers_fit))
+        variants.append(0)
+        for gpu_layers in variants:
+            for ctx in (max_ctx, max(128, max_ctx // 4)):
+                kv = "f16" if gpu_layers else "k8v4"
+                why = (f"gpu offload x{gpu_layers}" if gpu_layers
+                       else "cpu fallback")
                 ladder.append(Candidate(
                     ctx, kv, mmap=False, batch=min(512, ctx),
                     ubatch=min(128, max(32, ctx // 4)), threads=t,
-                    gpu=999, why=why))
+                    gpu=gpu_layers, why=why))
     for ctx in (max_ctx, max_ctx // 2, max(128, max_ctx // 4)):
-        for kv in ("f16", "q8_0"):
+        for kv in ("f16", "k8v4", "q8_0"):
             ladder.append(Candidate(
                 ctx, kv, mmap=False, batch=min(512, ctx),
                 ubatch=min(128, max(32, ctx // 4)), threads=t,
@@ -146,6 +194,11 @@ def optimize(model: str, *, bin_path: str, prompt: str,
     has_gpu = bool(sysinfo.gpu_adapters_registry())
     ladder = build_ladder(info, cores, threads=threads, max_ctx=max_ctx,
                           gpu=has_gpu)
+    cached = cached_candidate(model)
+    if cached is not None:
+        ladder.insert(0, cached)
+        if verbose:
+            print(f"[pc] cached plan found: {cached.label()}", file=sys.stderr)
 
     def _peak(r: dict) -> float:
         if target == "commit":
@@ -250,7 +303,7 @@ def scan(model: str, *, bin_path: str, prompt: str, n_predict: int = 32,
     t = threads or max(2, min(cores - 2, 8))
     rows: list[dict] = []
     for ctx in ctx_list:
-        for kv in ("f16", "q8_0"):
+        for kv in ("f16", "k8v4", "q8_0"):
             for mmap in (False, True):
                 cand = Candidate(ctx, kv, mmap=mmap, batch=min(512, ctx),
                                  ubatch=min(128, max(32, ctx // 4)),

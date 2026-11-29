@@ -577,6 +577,30 @@ def gpu_nvml_memory() -> list[dict]:
     return gpu_adapters_registry()
 
 
+def gpu_fit_layers(weights_mb: float, per_layer_mb: float,
+                   reserve_mb: int = 1200) -> int:
+    """How many layers fit in the adapter's free VRAM (magnitude's
+    device-room planning, self-owned).
+
+    Magnitude places weights per ``device_room_bytes`` (free VRAM minus a
+    workspace reserve); llama.cpp's own fitter refuses a user-forced
+    ``-ngl 999`` on an over-budget model ("failed to fit params to free
+    device memory ... abort"), so MINERVA computes the count itself.
+    """
+    used = gpu_used_mb()
+    rows = gpu_adapters_registry()
+    if not rows or used is None:
+        return 0
+    total = sum(r["dedicated_mb"] for r in rows)
+    room = max(0.0, total - used - reserve_mb)
+    if room <= 0 or per_layer_mb <= 0:
+        return 0
+    by_room = int(room / per_layer_mb)
+    if weights_mb <= room:
+        return 10 ** 9  # everything fits: "99 layers"
+    return max(0, by_room)
+
+
 def cpu_count() -> int:
     return cpu_summary()["cores"]
 

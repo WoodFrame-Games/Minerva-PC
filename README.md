@@ -536,6 +536,37 @@ Qwen3.5-4B Q4_K_M measured on the vulkan path: 2.7 GB of weights placed
 to the device (~4 GB VRAM allocated), host RSS ~4.9 GB after import,
 load-to-serving 251 s first run / ~160 s on cpu / cached after that.
 
+## Borrowed from Magnitude (2026-11-29)
+
+Four ideas crossed the fence from Magnitude's engine into MINERVA:
+
+1. **Mixed KV codec (`k8v4`)** - Magnitude's `affine-k8v4` KV codec:
+   K at q8_0, V at q4_0. llama.cpp already speaks both as separate
+   `--cache-type-k/-v`, so the planner now models K and V independently
+   (`kv_dtype_k` / `kv_dtype_v`), and the auto-tuner's ladder carries
+   it. Measured on Qwen2.5-1.5B (ctx 8192, `-lm none`): q8_0 **839 MB /
+   87 t/s**, k8v4 1001 MB / 45 t/s, f16 981 MB / 128 t/s - at small KV
+   the mixed codec buys nothing (its saving is 28 MB, inside run noise)
+   and its q4_0 V path halves decode, so `auto` engages `k8v4` only when
+   the absolute KV saving clears 64 MB - the large-KV case it exists for
+   (GigaChat4-class: 76 KB/token).
+2. **Device-room layer fit** - Magnitude places weights per
+   `device_room_bytes`; this llama.cpp build *refuses* a forced
+   `-ngl 999` over budget ("failed to fit params to free device memory,
+   abort"), so MINERVA computes the offload count itself from the
+   adapter's free VRAM minus a workspace reserve
+   (`sysinfo.gpu_fit_layers`), and the GPU ladder spans full / fitted /
+   zero offload instead of a fixed 999.
+3. **Cached plans (tuning records)** - Magnitude stores per-shape tuning
+   records so the second load is fast; MINERVA's auto-tuner now stores its
+   accepted plan (`runtime_profiles`) and offers it as the first ladder
+   rung on the next run of the same model on the same host, validated
+   live under the cap like any other rung.
+4. **Phased memory record** - Magnitude accounts host/device memory per
+   load phase; MINERVA's samplers already cover RSS/commit/VRAM, and the
+   per-attempt records now carry the target metric and the plan, so a
+   run reads like the engine's own accounting.
+
 ## Three engines, one box (measured 2026-11-29, RTX 5060, 12 threads)
 
 GigaChat4-37B-A4B Q4_K_M (22.2 GB, 33 hybrid layers: 24 GatedDeltaNet +

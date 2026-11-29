@@ -12,12 +12,34 @@ COMPUTE_OVERHEAD_MB = 192   # measured safety margin for graphs / buffers
 MIN_CONTEXT = 128
 DEFAULT_RESERVE_MB = 256
 DEFAULT_SAFETY = 0.90
-KV_CHOICES = ("auto",) + tuple(gguf.KV_BYTES_PER_ELEM)
+KV_CHOICES = ("auto",) + tuple(gguf.KV_BYTES_PER_ELEM) + ("k8v4",)
+
+
+def kv_split_mode(kv: str) -> tuple[str, str]:
+    """A KV choice names K's dtype; V follows it unless mixed.
+
+    "k8v4" is magnitude's affine codec transplanted: K q8_0, V q4_0.
+    """
+    if kv == "k8v4":
+        return "q8_0", "q4_0"
+    if kv in gguf.KV_BYTES_PER_ELEM:
+        return kv, kv
+    return "f16", "f16"
+
+
+def kv_mb_mixed(info: dict, ctx: int, kv: str) -> float:
+    kv_k, kv_v = kv_split_mode(kv)
+    return round((gguf.kv_bytes(info, ctx, kv_k)
+                  + gguf.kv_bytes(info, ctx, kv_v)) / 2 / 1024 / 1024, 1)
 
 
 def estimate_rss_mb(info: dict, ctx: int, kv_dtype: str = "q8_0",
                     overhead_mb: int = COMPUTE_OVERHEAD_MB) -> float:
-    return round(info["size_mb"] + gguf.kv_mb(info, ctx, kv_dtype) + overhead_mb, 1)
+    if kv_dtype == "k8v4":
+        kv_mb = kv_mb_mixed(info, ctx, "k8v4")
+    else:
+        kv_mb = gguf.kv_mb(info, ctx, kv_dtype)
+    return round(info["size_mb"] + kv_mb + overhead_mb, 1)
 
 
 def kv_cache_table(info: dict, ctx_list: tuple[int, ...] = (512, 1024, 2048, 4096, 8192)) -> list[dict]:
@@ -60,14 +82,23 @@ def make_plan(info: dict, mem: dict, cpu: dict, *,
     model_ctx = info.get("context_length", 0) or 4096
     wanted = ctx_request or model_ctx
 
-    # Quality-first policy: keep f16 KV unless the wanted context does not fit.
+    # Quality-first policy: keep f16 KV; fall back to magnitude's mixed
+    # codec (k8v4) before plain q8_0, then drop the context.
     if kv_dtype == "auto":
         f16_per_token_mb = gguf.kv_bytes(info, 1, "f16") / 1024 / 1024
         if wanted * f16_per_token_mb <= budget_for_kv_mb:
             kv_dtype = "f16"
+        elif kv_mb_mixed(info, wanted, "k8v4") < (
+                gguf.kv_mb(info, wanted, "q8_0") - 64.0):
+            # the mixed codec's absolute KV saving clears 64 MB: worth its
+            # slower q4_0 V path (large-ctx, large-KV-per-token models)
+            kv_dtype = "k8v4"
         else:
             kv_dtype = "q8_0"
-    if kv_dtype not in gguf.KV_BYTES_PER_ELEM:
+    kv_k, kv_v = kv_split_mode(kv_dtype)
+    if kv_dtype == "k8v4" or kv_k in gguf.KV_BYTES_PER_ELEM:
+        pass  # a known mode
+    else:
         raise ValueError(f"unsupported kv dtype {kv_dtype}")
 
     per_token_mb = gguf.kv_bytes(info, 1, kv_dtype) / 1024 / 1024
@@ -89,6 +120,8 @@ def make_plan(info: dict, mem: dict, cpu: dict, *,
         "model": info["path"],
         "quant": info["quant"],
         "kv_dtype": kv_dtype,
+        "kv_dtype_k": kv_k,
+        "kv_dtype_v": kv_v,
         "ctx": ctx,
         "max_ctx_allowed": max_ctx,
         "model_ctx": model_ctx,
@@ -151,9 +184,14 @@ def to_flags(config: dict, *, prompt: str, n_predict: int = 64,
     if single_turn:
         flags.append("-st")
     flags += ["-fa", "on" if config.get("flash_attn") else "off"]
-    kv = config.get("kv_dtype", "f16")
-    if kv != "f16":
-        flags += ["--cache-type-k", kv, "--cache-type-v", kv]
+    # mixed KV codec (magnitude's affine-k8v4 idea, llama.cpp as
+    # separate -ctk/-ctv): K keeps more precision than V
+    kv_k = config.get("kv_dtype_k", "f16")
+    kv_v = config.get("kv_dtype_v", "f16")
+    if kv_k != "f16":
+        flags += ["--cache-type-k", kv_k]
+    if kv_v != "f16":
+        flags += ["--cache-type-v", kv_v]
     if config.get("n_gpu_layers"):
         flags += ["-ngl", str(config["n_gpu_layers"])]
     return flags
