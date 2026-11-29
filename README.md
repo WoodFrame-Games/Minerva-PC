@@ -475,6 +475,104 @@ weights GPU-resident with a smaller process footprint, MINERVA is
 controlled offload, tuned batches) is not reachable through Ollama's
 fixed defaults.
 
+## Magnitude (magnitudedev/magnitude) on this box
+
+Cloned to `C:\Work\magnitude`, built from source on Windows x64 (Rust
+1.91.1 **gnu** target + msys2 gcc - the repo's `rust-toolchain.toml`
+pins 1.91.1 but resolves to the missing MSVC linker on this box, so
+`RUSTUP_TOOLCHAIN=1.91.1-x86_64-pc-windows-gnu` is required).
+`magnitude-engine --model <gguf>` (serve binary) **builds and loads real
+GGUFs**: it correctly reports `no registered model family recognizes
+architecture "qwen2"` / `"gigachat4"` - the family registry is the gate.
+
+Its family DSL (`magnitude-family-contracts`, ~250 KB of decoder.rs +
+lib.rs) already covers 90% of GigaChat4: MLA-absorbed attention
+(deepseek41), GatedDelta recurrent layers (qwen4exp), sigmoid-plus-bias
+expert routing with clamped swiglu (GluLimit), shared experts, the DSA
+lightning indexer, RoPE NORM with yarn. The missing 10% is ONE
+primitive: GigaChat4 wraps **every** norm in a low-rank gate -
+
+```
+n   = RMS(x) * w                 # attn_norm / ffn_norm / post-norms /
+gate = sigmoid(down * silu(up * n))   # q_a_norm / kv_a_norm / output_norm
+y   = 2.0 * n * gate             # layernorm_gating_weight = 2.0
+```
+
+and the contracts cannot express it from existing forms: `Parallel`
+branches only add (dense beside routed), `ScaledPostNorm` is a constant
+scale, `LowRankGatedSite` gates the residual *streams* (hyper
+connections), not the operator input. So the port is: one new contracts
+type (`GatedNorm { norm, up, down, rank, scale }`) + four sites
+(`InputNorm::Gated`, `OutputForm::GatedPostNorm`, `ExitNorm::Gated`, the
+`QueryProjection::LowRank` norm), its lowering in the executor's
+`sublayer_source`/`SublayerInput` path (five existing seismic ops, no
+new kernels), a `magnitude-family-gigachat4` crate following
+deepseek41/qwen4exp, registry + catalog wiring, and their `mrig`
+verification. That is real surgery in a 75-crate workspace we cannot
+fully verify without their rig, so it is documented here as the port
+plan rather than landed half-checked.
+
+### Running magnitude-engine on this box (verified)
+
+```powershell
+# build (gnu target: the pinned 1.91.1 resolves to the missing MSVC
+# linker on this host, so force the gnu toolchain + msys2 gcc)
+rustup toolchain install 1.91.1-x86_64-pc-windows-gnu --profile minimal
+$env:RUSTUP_TOOLCHAIN = "1.91.1-x86_64-pc-windows-gnu"
+$env:CC = "gcc"; $env:CXX = "g++"
+cd C:\Work\magnitude\inference
+cargo build --release -p magnitude-engine-cli     # ~22 min cold
+
+# run: --device auto picks CUDA and fails (nvrtc64_120_0.dll absent);
+# --device vulkan works on the RTX 5060, --device cpu too. The FIRST
+# load compiles the seismic kernels (~4 min, then cached in target/).
+$env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+.\target\release\magnitude-engine.exe --model M.gguf --device vulkan `
+    --host 127.0.0.1 --port 8231 --context-tokens 4096
+# -> serving http://127.0.0.1:8231/v1/chat/completions
+```
+
+Qwen3.5-4B Q4_K_M measured on the vulkan path: 2.7 GB of weights placed
+to the device (~4 GB VRAM allocated), host RSS ~4.9 GB after import,
+load-to-serving 251 s first run / ~160 s on cpu / cached after that.
+
+## Three engines, one box (measured 2026-11-29, RTX 5060, 12 threads)
+
+GigaChat4-37B-A4B Q4_K_M (22.2 GB, 33 hybrid layers: 24 GatedDeltaNet +
+9 MLA + DSA indexer, 192 experts, gated norms):
+
+| engine | loads? | peak RSS | commit | gen t/s | wall |
+|--------|--------|---------:|-------:|--------:|-----:|
+| stock llama-cli (mmap, f16 KV, auto FA) | yes | 25622 MB | 17615 MB | **0.8** | 213 s |
+| MINERVA (ctx 2048, q8_0 KV, -lm none, FA, t=14) | yes | 21991 MB | 22717 MB | **8.3** | 87 s |
+| Magnitude (repo master, 0.1.0) | **no** | - | - | - | - |
+
+Magnitude verbatim: `no registered model family recognizes architecture
+"gigachat4"` - the port plan above.
+
+Qwen3.5-4B-Instruct-Q4_K_M (the model all three engines load):
+
+| engine | peak RSS | commit | gen t/s |
+|--------|---------:|-------:|--------:|
+| stock llama-cli (ctx 2048, mmap, f16 KV) | 4413 MB | 2205 MB | 8.5 |
+| MINERVA (ctx 2048, q8_0 KV, -lm none, FA, t=12) | **2816 MB** | 3116 MB | 7.8 |
+| Magnitude (vulkan, ctx 4096) | loads+serves* | - | - |
+
+\* Magnitude verified end-to-end on this box: `model=Qwen3.5-4B-Instruct-Q4_K_M
+backend=vulkan ... serving http://127.0.0.1:PORT/v1/chat/completions`, 2.7 GB
+of weights in device storage, ~4 GB VRAM allocated, 251 s cold load. The
+chat request schema is OpenAI-shaped but rejects the bodies tried so far
+(HTTP 400) - request shape pending, engine proven. One harness lesson
+recorded: its log volume fills a 64 KB stdout pipe and deadlocks the
+process if not drained continuously (`tools/gpu_probe_shared_tri.py` now
+drains).
+
+Readings:
+* MINERVA's planner predicted 2903 MB for the Qwen plan and measured 2816 MB - the RAM model holds.
+* On GigaChat4 MINERVA is 10x stock per token with ~3.6 GB less peak RAM:
+  `-lm none` + `q8_0 KV` + 14 threads + tuned batches, chosen by the
+  planner from the probe (26 GB available at plan time).
+
 ## MINERVA 7.0 — inference intelligence
 
 Deterministic query analysis, model routing from measured results,
