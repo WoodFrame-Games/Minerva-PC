@@ -65,28 +65,17 @@ class Server:
         raise TimeoutError("server did not become ready")
 
     def _monitor(self) -> None:
-        status = f"/proc/{self.proc.pid}/status" if self.proc else ""
-        while not self.stop_event.wait(0.02):
-            try:
-                with open(status, encoding="utf-8", errors="replace") as fh:
-                    for line in fh:
-                        if line.startswith("VmRSS:"):
-                            v = float(line.split()[1])
-                            self.stats["max_rss_kb"] = max(
-                                self.stats["max_rss_kb"], v
-                            )
-                        elif line.startswith("VmHWM:"):
-                            v = float(line.split()[1])
-                            self.stats["max_hwm_kb"] = max(
-                                self.stats["max_hwm_kb"], v
-                            )
-                        elif line.startswith("VmPeak:"):
-                            v = float(line.split()[1])
-                            self.stats["max_vpeak_kb"] = max(
-                                self.stats["max_vpeak_kb"], v
-                            )
-            except OSError:
-                return
+        from . import sysinfo
+        while not self.stop_event.wait(0.02) and self.proc:
+            mem = sysinfo.process_memory(self.proc.pid)
+            if mem is None:
+                continue
+            self.stats["max_rss_kb"] = max(self.stats["max_rss_kb"],
+                                           mem["rss_kb"])
+            self.stats["max_hwm_kb"] = max(self.stats["max_hwm_kb"],
+                                           mem["hwm_kb"])
+            self.stats["max_vpeak_kb"] = max(self.stats["max_vpeak_kb"],
+                                             mem["vpeak_kb"])
 
     def chat(self, prompt: str, n_predict: int = 16, *,
              stream: bool = True, timeout: int = 300) -> dict:

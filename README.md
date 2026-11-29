@@ -280,6 +280,69 @@ All raw results are in `~/minerva/minerva.db` (`probes`, `plans`, `runs`,
 `hardware_profiles`, `thermal_metrics`, `runtime_profiles`,
 `lifecycle_events`, `model_usage`, `memory_schedule`, `model_registry`).
 
+## Windows edition
+
+The same codebase runs on Windows x64 (tested on AMD64 / Python 3.14).
+All platform access goes through `minerva/sysinfo.py` - the Termux /proc
+path and the WinAPI path yield the same JSON shapes:
+
+| Concept | Linux / Termux | Windows |
+|---------|----------------|---------|
+| memory | `/proc/meminfo` (`MemAvailable`) | `GlobalMemoryStatusEx` (`ullAvailPhys`) |
+| CPU | `/proc/cpuinfo` features | host properties (`platform.processor`) |
+| process RSS / HWM / VmPeak | `/proc/<pid>/status` | `GetProcessMemoryInfo` (`WorkingSetSize`, `PeakWorkingSetSize`, `PrivateUsage`) |
+| hard memory cap | `RLIMIT_AS` via `preexec_fn` | job object, `ProcessMemoryLimit`, assigned post-spawn |
+| CPU load | `/proc/stat` | `GetSystemTimes` |
+| process CPU | `/proc/<pid>/stat` | `GetProcessTimes` |
+
+Notes:
+* `sysinfo.process_memory(pid)` returns `rss_kb` / `hwm_kb` / `vpeak_kb` on
+  every platform; on Windows `vpeak_kb` is commit
+  (`max(PrivateUsage, PeakPagefileUsage)`), the closest public analog.
+* Swap is still excluded from the RAM budget on Windows.
+* ARM-specific reporting (fp16/dotprod/SVE, big.LITTLE clusters) stays empty
+  on x86 - reported, never faked.
+* `store.py` connections now close deterministically (`store._db()`):
+  the old `with connect() as con:` idiom leaks the handle, and on Windows
+  the live file lock breaks temp-dir cleanup and re-open.
+* The `llama-cli` binary: build from source
+  (`cmake --build build --target llama-cli`, Ninja/VS generator both fine)
+  or take a prebuilt CPU x64 build. `probe.llama_bin()` prefers a local
+  build in `MINERVA_HOME/llama.cpp/build/bin`, `PATH` second.
+
+```powershell
+$env:PYTHONPATH = "C:\path\to\minerva"
+python -m minerva.cli probe
+python -m minerva.cli analyze C:\models\Qwen2.5-1.5B-Instruct-Q4_K_M.gguf
+python tools/win_bench.py --model C:\models\Qwen2.5-1.5B-Instruct-Q4_K_M.gguf `
+    --bin llama-cli.exe --threads 12 --ctx 2048 --repeats 3
+```
+
+`tools/win_bench.py` is the A/B benchmark: `baseline` (stock flags, model
+context, mmap), `baseline_2k` (same but ctx 2048) and `minerva`
+(ctx 2048, `-lm none`, FA on), interleaved, RAM measured live.
+
+Measured on Windows 11 x64, i5-13400F, 12 threads, llama-cli 1.0.0-dev,
+Qwen2.5-1.5B-Instruct-Q4_K_M (940 MB), 6 prompts x 3 repeats
+(`bench_windows.csv`, 2026-11-29):
+
+| config | flags | peak RSS | commit | gen t/s |
+|--------|-------|---------:|-------:|--------:|
+| baseline | ctx 32768, f16 KV, mmap, FA off | 2505.2 MB | 2468.2 MB | 26.2 |
+| baseline_2k | ctx 2048, rest identical | 1664.1 MB | 845.4 MB | 26.9 |
+| minerva | ctx 2048, f16 KV, `-lm none`, FA on | **1066.2 MB** | 1127.0 MB | **27.7** |
+
+Attribution (the README's Android caveat, resolved on this machine): the
+context reduction 32768 -> 2048 removes the f16 KV cache (~840 MB of the
+saving); `-lm none` takes another ~600 MB off RSS but *raises* commit by
+~280 MB, because the weights stop being file-backed pages and become
+anonymous memory. RSS is what MINERVA budgets against; commit is only
+charged against the system commit limit (pagefile / job object /
+`RLIMIT_AS` analog). On a system with a tight commit ceiling, mmap
+survives where `-lm none` gets rejected.
+
+Cross-platform tests: `python -m unittest discover -s tests`.
+
 ## MINERVA 7.0 — inference intelligence
 
 Deterministic query analysis, model routing from measured results,

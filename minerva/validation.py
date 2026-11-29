@@ -236,16 +236,17 @@ def soak(model: str | None = None, *, duration_s: int = 120,
     cfg = _cfg(info, mem, cpu, ctx, engine="MINERVA", threads=4)
     srv = server_runner.Server(cfg)
     srv.start()
-    from .runner import _read_kb
+    from . import sysinfo
     history = []
     prompt = "Count slowly from 1 to 20."
     t0 = time.monotonic()
     try:
         while time.monotonic() - t0 < duration_s:
             srv.chat(prompt, n_predict=24, stream=False)
-            rss = _read_kb(f"/proc/{srv.proc.pid}/status", "VmRSS")
-            if rss is not None:
-                history.append((round(time.monotonic() - t0, 2), rss / 1024))
+            mem = sysinfo.process_memory(srv.proc.pid)
+            if mem is not None:
+                history.append((round(time.monotonic() - t0, 2),
+                                mem["rss_kb"] / 1024))
     finally:
         srv.stop()
     first = history[0][1] if history else 0.0

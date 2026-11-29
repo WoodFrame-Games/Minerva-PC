@@ -1,57 +1,40 @@
 """Run llama.cpp and measure real RAM + throughput.
 
-RSS is sampled from /proc/<pid>/status, not estimated. No root required,
-no cgroups required. An optional RLIMIT_AS emulates a hard memory ceiling
-without touching Android settings.
+RSS is sampled from the live process, not estimated:
+  * POSIX:    /proc/<pid>/status (VmRSS / VmHWM / VmPeak)
+  * Windows:  GetProcessMemoryInfo (WorkingSet / PeakWorkingSet / commit)
+
+No root required, no cgroups required. The optional memory ceiling is applied
+via RLIMIT_AS on POSIX and a job object (ProcessMemoryLimit) on Windows,
+set on the child only - never touching system settings.
 """
 from __future__ import annotations
 
 import os
 import re
-import resource
 import subprocess
 import threading
 import time
 from datetime import datetime, timezone
 
-from . import planner
+from . import planner, sysinfo
 
 _TS_RE = re.compile(r"Prompt:\s*([\d.]+)\s*t/s.*?Generation:\s*([\d.]+)\s*t/s", re.S)
 
 
-def _read_kb(path: str, key: str) -> float | None:
-    try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if line.startswith(key + ":"):
-                    return float(line.split()[1])
-    except (OSError, IndexError, ValueError):
-        pass
-    return None
-
-
 def _monitor(pid: int, stop: threading.Event, stats: dict) -> None:
-    status = f"/proc/{pid}/status"
     while not stop.is_set():
-        rss = _read_kb(status, "VmRSS")
-        hwm = _read_kb(status, "VmHWM")
-        vpeak = _read_kb(status, "VmPeak")
-        if rss is not None:
+        mem = sysinfo.process_memory(pid)
+        if mem is not None:
             stats["samples"] += 1
-            stats["last_rss_kb"] = rss
-            stats["max_rss_kb"] = max(stats["max_rss_kb"], rss)
-        if hwm is not None:
-            stats["max_hwm_kb"] = max(stats["max_hwm_kb"], hwm)
-        if vpeak is not None:
-            stats["max_vpeak_kb"] = max(stats["max_vpeak_kb"], vpeak)
-        avail = _read_kb("/proc/meminfo", "MemAvailable")
-        if avail is not None:
-            stats["min_avail_kb"] = min(stats["min_avail_kb"], avail)
+            stats["last_rss_kb"] = mem["rss_kb"]
+            stats["max_rss_kb"] = max(stats["max_rss_kb"], mem["rss_kb"])
+            stats["max_hwm_kb"] = max(stats["max_hwm_kb"], mem["hwm_kb"])
+            stats["max_vpeak_kb"] = max(stats["max_vpeak_kb"], mem["vpeak_kb"])
+        avail = sysinfo.memory_mb()["available_mb"]
+        if avail:
+            stats["min_avail_kb"] = min(stats["min_avail_kb"], avail * 1024)
         stop.wait(0.02)
-
-
-def _set_rlimit(limit_bytes: int) -> None:
-    resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
 
 
 def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
@@ -61,18 +44,22 @@ def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
     cmd = [bin_path] + planner.to_flags(
         config, prompt=prompt, n_predict=n_predict, single_turn=True
     )
-    preexec = None
-    if rlimit_as_mb:
-        limit_bytes = int(rlimit_as_mb * 1024 * 1024)
-        preexec = lambda: _set_rlimit(limit_bytes)
 
     stats = {
         "samples": 0, "last_rss_kb": 0.0, "max_rss_kb": 0.0,
         "max_hwm_kb": 0.0, "max_vpeak_kb": 0.0,
-        "min_avail_kb": float("inf"),
+        "min_avail_kb": float("inf"), "limit_error": None,
     }
     stop = threading.Event()
     started = time.monotonic()
+
+    limit = sysinfo.MemoryLimit(
+        handle=None, limit_mb=rlimit_as_mb or None
+    )
+    preexec = None
+    if rlimit_as_mb and not sysinfo.IS_WINDOWS:
+        preexec = limit.preexec
+
     try:
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -83,6 +70,13 @@ def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
             "label": label, "ok": False, "error": str(exc), "cmd": cmd,
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
+
+    # Windows: the job object can only be applied after the process exists.
+    if rlimit_as_mb and sysinfo.IS_WINDOWS:
+        limit.handle = int(proc._handle)  # type: ignore[attr-defined]
+        limit.apply()
+        if limit.error:
+            stats["limit_error"] = limit.error
 
     watcher = threading.Thread(target=_monitor, args=(proc.pid, stop, stats),
                                daemon=True)
@@ -97,6 +91,8 @@ def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
     finally:
         stop.set()
         watcher.join(timeout=1)
+        if rlimit_as_mb and sysinfo.IS_WINDOWS:
+            limit.release()
 
     elapsed = round(time.monotonic() - started, 2)
     clean_err = re.sub(r"\x1b\[[0-9;]*m", "", (err or "") + "\n" + (out or ""))
@@ -126,6 +122,7 @@ def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
         "peak_vsize_mb": round(stats["max_vpeak_kb"] / 1024, 1),
         "min_available_mb": (round(min_avail / 1024, 1)
                              if min_avail != float("inf") else None),
+        "cap_error": stats.get("limit_error"),
         "elapsed_s": elapsed,
         "returncode": rc,
         "ok": rc == 0 and bool(answer),

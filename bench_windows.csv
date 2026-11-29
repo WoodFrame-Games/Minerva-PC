@@ -1,0 +1,55 @@
+plan,repeat,prompt_idx,prompt,ok,returncode,peak_rss_mb,peak_hwm_mb,peak_vsize_mb,min_available_mb,prompt_tps,gen_tps,grade,elapsed_s,answer,timestamp
+baseline,0,0,What is 17 + 26? Answer with just the number.,True,0,2505.6,2505.6,2468.5,11748.6,187.0,23.3,1,2.16,43,2026-11-29T15:36:56+00:00
+baseline,0,1,What is 9 * 8? Answer with just the number.,True,0,2505.3,2505.4,2468.2,11764.9,180.5,24.3,1,2.14,72,2026-11-29T15:37:01+00:00
+baseline,0,2,What is 100 - 37? Answer with just the number.,True,0,2505.4,2505.4,2468.2,11746.7,183.9,23.1,1,2.12,63,2026-11-29T15:37:06+00:00
+baseline,0,3,What is the capital of France? Answer with just the name.,True,0,2505.3,2505.4,2468.2,11741.8,175.3,25.0,,2.11,Paris,2026-11-29T15:37:11+00:00
+baseline,0,4,Why is the sky blue? Answer in one sentence.,True,0,2504.8,2504.9,2468.2,11737.2,177.2,24.8,,3.21,"The sky appears blue because the Earth's atmosphere scatters shorter wavelengths of light more than longer wavelengths, making blue light the predominant color we see.",2026-11-29T15:37:17+00:00
+baseline,0,5,What is 15 % of 200? Answer with just the number.,True,0,2505.1,2505.2,2467.9,11702.8,194.9,27.2,,1.95,30,2026-11-29T15:37:22+00:00
+baseline_2k,0,0,What is 17 + 26? Answer with just the number.,True,0,1663.3,1663.4,844.6,12544.4,193.4,26.9,1,1.42,43,2026-11-29T15:37:27+00:00
+baseline_2k,0,1,What is 9 * 8? Answer with just the number.,True,0,1664.1,1664.2,845.4,12549.0,191.5,17.4,1,1.47,72,2026-11-29T15:37:31+00:00
+baseline_2k,0,2,What is 100 - 37? Answer with just the number.,True,0,1664.4,1664.4,845.2,12592.0,199.9,26.7,1,1.67,63,2026-11-29T15:37:36+00:00
+baseline_2k,0,3,What is the capital of France? Answer with just the name.,True,0,1664.1,1664.2,845.4,12563.9,181.7,27.8,,1.57,Paris,2026-11-29T15:37:40+00:00
+baseline_2k,0,4,Why is the sky blue? Answer in one sentence.,True,0,1663.8,1663.8,845.1,12579.7,191.5,25.0,,2.49,"The sky appears blue because the Earth's atmosphere scatters shorter wavelengths of light more than longer wavelengths, making blue light the predominant color we see.",2026-11-29T15:37:46+00:00
+baseline_2k,0,5,What is 15 % of 200? Answer with just the number.,True,0,1664.5,1664.5,845.5,12593.8,191.6,24.7,,1.5,30,2026-11-29T15:37:50+00:00
+minerva,0,0,What is 17 + 26? Answer with just the number.,True,0,1066.9,1066.9,1127.5,13178.4,202.5,25.9,1,1.38,43,2026-11-29T15:37:55+00:00
+minerva,0,1,What is 9 * 8? Answer with just the number.,True,0,1065.6,1065.7,1126.5,13164.4,204.0,25.7,1,1.37,72,2026-11-29T15:37:59+00:00
+minerva,0,2,What is 100 - 37? Answer with just the number.,True,0,1066.2,1066.3,1126.8,13586.6,154.7,24.8,1,1.67,63,2026-11-29T15:38:04+00:00
+minerva,0,3,What is the capital of France? Answer with just the name.,True,0,1066.4,1066.5,1127.4,13926.1,210.4,27.4,,1.31,Paris,2026-11-29T15:38:08+00:00
+minerva,0,4,Why is the sky blue? Answer in one sentence.,True,0,1066.4,1066.5,1127.3,13937.5,220.6,27.4,,2.4,"The sky appears blue because the Earth's atmosphere scatters sunlight in all directions, with blue light being scattered more than other colors due to its shorter wavelength.",2026-11-29T15:38:13+00:00
+minerva,0,5,What is 15 % of 200? Answer with just the number.,True,0,1067.1,1067.2,1127.4,13943.4,230.7,26.5,,1.34,30,2026-11-29T15:38:18+00:00
+baseline,1,0,What is 17 + 26? Answer with just the number.,True,0,2505.5,2505.5,2468.2,12511.8,197.4,26.9,1,1.93,43,2026-11-29T15:38:23+00:00
+baseline,1,1,What is 9 * 8? Answer with just the number.,True,0,2505.3,2505.4,2468.0,12512.6,197.0,26.6,1,1.94,72,2026-11-29T15:38:28+00:00
+baseline,1,2,What is 100 - 37? Answer with just the number.,True,0,2505.3,2505.4,2468.2,12517.1,197.8,26.9,1,1.9,63,2026-11-29T15:38:33+00:00
+baseline,1,3,What is the capital of France? Answer with just the name.,True,0,2505.2,2505.2,2468.3,12538.5,193.7,26.5,,1.89,Paris,2026-11-29T15:38:37+00:00
+baseline,1,4,Why is the sky blue? Answer in one sentence.,True,0,2504.3,2504.4,2467.8,12454.5,192.3,26.1,,2.95,"The sky appears blue because the Earth's atmosphere scatters shorter wavelengths of light more than longer wavelengths, making blue light the predominant color we see.",2026-11-29T15:38:43+00:00
+baseline,1,5,What is 15 % of 200? Answer with just the number.,True,0,2505.3,2505.3,2468.0,12418.0,199.6,25.9,,1.95,30,2026-11-29T15:38:48+00:00
+baseline_2k,1,0,What is 17 + 26? Answer with just the number.,True,0,1664.1,1664.2,845.4,13233.6,200.0,25.8,1,1.46,43,2026-11-29T15:38:53+00:00
+baseline_2k,1,1,What is 9 * 8? Answer with just the number.,True,0,1663.9,1663.9,845.2,13165.0,188.1,24.2,1,1.63,72,2026-11-29T15:38:57+00:00
+baseline_2k,1,2,What is 100 - 37? Answer with just the number.,True,0,1664.6,1664.7,845.3,13116.0,199.6,26.9,1,1.63,63,2026-11-29T15:39:02+00:00
+baseline_2k,1,3,What is the capital of France? Answer with just the name.,True,0,1663.7,1663.8,845.5,13084.2,192.8,26.2,,1.6,Paris,2026-11-29T15:39:07+00:00
+baseline_2k,1,4,Why is the sky blue? Answer in one sentence.,True,0,1663.9,1664.0,845.8,13071.3,198.3,26.3,,2.65,"The sky appears blue because the Earth's atmosphere scatters shorter wavelengths of light more than longer wavelengths, making blue light the predominant color we see.",2026-11-29T15:39:12+00:00
+baseline_2k,1,5,What is 15 % of 200? Answer with just the number.,True,0,1664.4,1664.5,845.4,13070.9,198.3,28.1,,1.41,30,2026-11-29T15:39:17+00:00
+minerva,1,0,What is 17 + 26? Answer with just the number.,True,0,1065.8,1065.9,1126.4,13798.0,194.7,28.6,1,1.4,43,2026-11-29T15:39:21+00:00
+minerva,1,1,What is 9 * 8? Answer with just the number.,True,0,1066.2,1066.2,1126.8,13818.7,195.4,27.7,1,1.39,72,2026-11-29T15:39:26+00:00
+minerva,1,2,What is 100 - 37? Answer with just the number.,True,0,1066.2,1066.3,1127.0,17382.5,212.0,28.0,1,1.38,63,2026-11-29T15:39:30+00:00
+minerva,1,3,What is the capital of France? Answer with just the name.,True,0,1065.5,1065.6,1126.6,17421.8,212.0,29.2,,1.3,Paris,2026-11-29T15:39:34+00:00
+minerva,1,4,Why is the sky blue? Answer in one sentence.,True,0,1066.2,1066.2,1127.1,17437.3,209.3,29.6,,2.31,"The sky appears blue because the Earth's atmosphere scatters sunlight in all directions, with blue light being scattered more than other colors due to its shorter wavelength.",2026-11-29T15:39:40+00:00
+minerva,1,5,What is 15 % of 200? Answer with just the number.,True,0,1066.8,1066.8,1127.1,17319.5,210.0,27.6,,1.37,30,2026-11-29T15:39:44+00:00
+baseline,2,0,What is 17 + 26? Answer with just the number.,True,0,2505.9,2505.9,2468.4,15881.7,197.8,27.3,1,2.13,43,2026-11-29T15:39:49+00:00
+baseline,2,1,What is 9 * 8? Answer with just the number.,True,0,2504.9,2505.0,2468.1,15786.9,197.3,28.3,1,1.88,72,2026-11-29T15:39:54+00:00
+baseline,2,2,What is 100 - 37? Answer with just the number.,True,0,2505.0,2505.1,2468.0,15759.1,156.2,24.4,1,2.05,63,2026-11-29T15:39:59+00:00
+baseline,2,3,What is the capital of France? Answer with just the name.,True,0,2505.1,2505.2,2468.4,15402.8,187.7,26.4,,1.88,Paris,2026-11-29T15:40:04+00:00
+baseline,2,4,Why is the sky blue? Answer in one sentence.,True,0,2504.8,2504.9,2467.9,15066.7,193.2,25.4,,3.0,"The sky appears blue because the Earth's atmosphere scatters shorter wavelengths of light more than longer wavelengths, making blue light the predominant color we see.",2026-11-29T15:40:10+00:00
+baseline,2,5,What is 15 % of 200? Answer with just the number.,True,0,2505.2,2505.3,2467.5,15698.4,200.5,26.3,,1.98,30,2026-11-29T15:40:15+00:00
+baseline_2k,2,0,What is 17 + 26? Answer with just the number.,True,0,1664.2,1664.2,845.3,16545.0,201.9,26.8,1,1.41,43,2026-11-29T15:40:19+00:00
+baseline_2k,2,1,What is 9 * 8? Answer with just the number.,True,0,1663.9,1664.0,845.4,16557.0,202.7,27.1,1,1.41,72,2026-11-29T15:40:24+00:00
+baseline_2k,2,2,What is 100 - 37? Answer with just the number.,True,0,1664.5,1664.6,845.4,16550.9,206.6,27.7,1,1.46,63,2026-11-29T15:40:28+00:00
+baseline_2k,2,3,What is the capital of France? Answer with just the name.,True,0,1663.6,1663.7,845.3,16559.1,192.2,27.0,,1.38,Paris,2026-11-29T15:40:32+00:00
+baseline_2k,2,4,Why is the sky blue? Answer in one sentence.,True,0,1663.7,1663.8,845.3,16517.9,199.0,27.9,,2.33,"The sky appears blue because the Earth's atmosphere scatters shorter wavelengths of light more than longer wavelengths, making blue light the predominant color we see.",2026-11-29T15:40:38+00:00
+baseline_2k,2,5,What is 15 % of 200? Answer with just the number.,True,0,1664.6,1664.6,845.4,16521.6,200.7,28.2,,1.47,30,2026-11-29T15:40:42+00:00
+minerva,2,0,What is 17 + 26? Answer with just the number.,True,0,1065.5,1065.6,1126.1,17171.9,220.9,27.8,1,1.37,43,2026-11-29T15:40:47+00:00
+minerva,2,1,What is 9 * 8? Answer with just the number.,True,0,1065.9,1066.0,1126.8,16790.6,212.4,27.4,1,1.3,72,2026-11-29T15:40:51+00:00
+minerva,2,2,What is 100 - 37? Answer with just the number.,True,0,1067.0,1067.1,1127.6,16776.1,218.4,27.8,1,1.34,63,2026-11-29T15:40:55+00:00
+minerva,2,3,What is the capital of France? Answer with just the name.,True,0,1066.3,1066.3,1127.4,16780.8,216.2,28.6,,1.29,Paris,2026-11-29T15:41:00+00:00
+minerva,2,4,Why is the sky blue? Answer in one sentence.,True,0,1065.5,1065.6,1126.7,16755.3,214.1,27.1,,2.41,"The sky appears blue because the Earth's atmosphere scatters sunlight in all directions, with blue light being scattered more than other colors due to its shorter wavelength.",2026-11-29T15:41:05+00:00
+minerva,2,5,What is 15 % of 200? Answer with just the number.,True,0,1066.7,1066.8,1127.3,16612.4,219.5,29.9,,1.35,30,2026-11-29T15:41:09+00:00

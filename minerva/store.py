@@ -1,6 +1,7 @@
 """SQLite result store for MINERVA experiments."""
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from datetime import datetime, timezone
@@ -17,8 +18,24 @@ def connect() -> sqlite3.Connection:
     return con
 
 
+@contextlib.contextmanager
+def _db():
+    """Transaction-scoped connection that also CLOSES the handle.
+
+    Plain `with _db() as con:` commits/rolls back but never closes -
+    on Windows the leftover handle keeps the file locked (tearDown
+    errors in tests, unremovable db on exit).
+    """
+    con = connect()
+    try:
+        with con:
+            yield con
+    finally:
+        con.close()
+
+
 def init_db() -> None:
-    with connect() as con:
+    with _db() as con:
         con.executescript(
             """
             CREATE TABLE IF NOT EXISTS probes (
@@ -233,7 +250,7 @@ def init_db() -> None:
         )
         # One-time migration: heuristic scores recorded before 7.0 were
         # computed against unrelated prompts and must not train routing.
-        with connect() as con:
+        with _db() as con:
             version = con.execute("PRAGMA user_version").fetchone()[0]
             if version < 7:
                 con.execute(
@@ -242,7 +259,7 @@ def init_db() -> None:
                 )
                 con.execute("PRAGMA user_version=7")
         # Backward-compatible additive migrations (4.0).
-        with connect() as con:
+        with _db() as con:
             for table in ("runs", "metrics3"):
                 cols = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
                 if "engine" not in cols:
@@ -262,7 +279,7 @@ def init_db() -> None:
 
 def save_query_metrics(query_hash: str, analysis: dict) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             """INSERT INTO query_metrics
                (ts, query_hash, task_type, complexity, context_tokens,
@@ -281,7 +298,7 @@ def save_routing(query_hash: str, selected_model: str, engine: str,
                  score: float, reasons: dict, alternatives: list,
                  fallback_used: bool = False) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             """INSERT INTO routing_decisions
                (ts, query_hash, selected_model, engine, score, reasons,
@@ -301,7 +318,7 @@ def save_task_result(query_hash: str, task_type: str, model: str,
                      rss_mb: float | None, tps: float | None,
                      answer: str) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             """INSERT INTO task_results
                (ts, query_hash, task_type, model, engine, stage, score,
@@ -317,7 +334,7 @@ def save_task_result(query_hash: str, task_type: str, model: str,
 def save_routing_profile(name: str, policy: dict,
                          offline_eval: dict, active: bool = False) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             """INSERT INTO routing_profiles
                (ts, name, policy, offline_eval, active) VALUES (?,?,?,?,?)""",
@@ -331,7 +348,7 @@ def save_routing_profile(name: str, policy: dict,
 def save_lifecycle(model: str, from_state: str, to_state: str,
                    reason: str, detail: dict | None = None) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             "INSERT INTO lifecycle_events(ts, model, from_state, to_state, "
             "reason, detail) VALUES (?,?,?,?,?,?)",
@@ -346,7 +363,7 @@ def save_usage(model: str, engine: str, action: str,
                load_s: float | None = None, rss_mb: float | None = None,
                tps: float | None = None, quality: float | None = None) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             "INSERT INTO model_usage(ts, model, engine, action, load_s, "
             "rss_mb, tps, quality) VALUES (?,?,?,?,?,?,?,?)",
@@ -358,7 +375,7 @@ def save_usage(model: str, engine: str, action: str,
 
 def save_schedule(plan: dict, decision: dict) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             "INSERT INTO memory_schedule(ts, plan, decision) VALUES (?,?,?)",
             (datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -370,7 +387,7 @@ def save_schedule(plan: dict, decision: dict) -> int:
 
 def save_model_registry(desc: dict) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             """INSERT INTO model_registry
                (ts, path, format, architecture, quant, size_mb, params_b,
@@ -389,7 +406,7 @@ def save_model_registry(desc: dict) -> int:
 
 def save_hardware_profile(data: dict) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             """INSERT INTO hardware_profiles
                (ts, device, arch, cores, online, features, clusters,
@@ -410,7 +427,7 @@ def save_hardware_profile(data: dict) -> int:
 
 def save_thermal(data: dict) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             """INSERT INTO thermal_metrics
                (ts, source, temp_c, status, throttling, detail)
@@ -426,7 +443,7 @@ def save_thermal(data: dict) -> int:
 def save_runtime_profile(device: str, model: str, engine: str,
                          config: dict, metrics: dict) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             """INSERT INTO runtime_profiles
                (ts, device, model, engine, config, metrics)
@@ -442,7 +459,7 @@ def save_runtime_profile(device: str, model: str, engine: str,
 def save_engine(name: str, version: str, detected: bool,
                 capabilities: dict) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             "INSERT INTO engines(ts, name, version, detected, capabilities) "
             "VALUES (?,?,?,?,?)",
@@ -456,7 +473,7 @@ def save_engine(name: str, version: str, detected: bool,
 def save_cross_run(engine: str, model: str, config: dict,
                    metrics: dict) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             "INSERT INTO cross_runs(ts, engine, model, config, metrics) "
             "VALUES (?,?,?,?,?)",
@@ -469,7 +486,7 @@ def save_cross_run(engine: str, model: str, config: dict,
 
 def save_probe(data: dict) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             "INSERT INTO probes(ts, data) VALUES (?, ?)",
             (data.get("timestamp", ""), json.dumps(data, ensure_ascii=False)),
@@ -479,7 +496,7 @@ def save_probe(data: dict) -> int:
 
 def save_plan(data: dict) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             "INSERT INTO plans(ts, model, data) VALUES (?, ?, ?)",
             (data.get("timestamp", ""), data.get("model", ""),
@@ -503,7 +520,7 @@ def save_run(data: dict, quality: float | None = None,
         except Exception:
             hardware = {}
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             """INSERT INTO runs
                (ts, label, engine, model, quant, config, prompt, answer,
@@ -534,7 +551,7 @@ def save_metrics3(session: str, model: str, config: dict, metrics: dict,
                   engine: str = "llama-server",
                   hardware: dict | None = None) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             """INSERT INTO metrics3
                (ts, session, model, config, peak_rss_mb, vmhwm_mb, vmpeak_mb,
@@ -564,7 +581,7 @@ def save_metrics3(session: str, model: str, config: dict, metrics: dict,
 def save_event(session: str, level: str, message: str,
                config: dict | None = None) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             "INSERT INTO events(ts, session, level, message, config) "
             "VALUES (?,?,?,?,?)",
@@ -578,7 +595,7 @@ def save_event(session: str, level: str, message: str,
 def save_validation(section: str, label: str, model: str, config: dict,
                     metrics: dict) -> int:
     init_db()
-    with connect() as con:
+    with _db() as con:
         cur = con.execute(
             """INSERT INTO validation(ts, section, label, model, config, metrics)
                VALUES (?,?,?,?,?,?)""",

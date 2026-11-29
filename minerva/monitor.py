@@ -1,16 +1,19 @@
 """Stage 1: lightweight real-time resource monitor.
 
-No root, no cgroups. Samples only /proc files. Keeps aggregates in fixed-size
-counters; full history is optional and downsampled to at most 1 point/second.
+No root, no cgroups. POSIX: /proc files. Windows: GlobalMemoryStatusEx +
+GetSystemTimes + GetProcessMemoryInfo (see sysinfo.py). Keeps aggregates in
+fixed-size counters; full history is optional and downsampled to at most
+1 point/second.
 """
 from __future__ import annotations
 
 import os
 import statistics
-import subprocess
 import threading
 import time
 from datetime import datetime, timezone
+
+from . import sysinfo
 
 
 def _kv(path: str) -> dict[str, str]:
@@ -52,6 +55,9 @@ def online_cores() -> int:
 
 
 def _cpu_jiffies() -> tuple[float, float]:
+    snap = sysinfo.cpu_times()
+    if snap is not None:
+        return snap
     try:
         with open("/proc/stat", encoding="utf-8") as fh:
             parts = fh.readline().split()
@@ -95,11 +101,16 @@ class ResourceMonitor:
         self._prev_t = time.monotonic()
 
     def _proc_jiffies(self) -> float:
-        try:
-            fields = open(f"/proc/{self.pid}/stat", encoding="utf-8").read().split()
-            return float(fields[13]) + float(fields[14])
-        except (OSError, ValueError, IndexError):
-            return 0.0
+        """CPU time in clock ticks (POSIX) or a scaled equivalent (Windows)."""
+        if os.name != "nt":
+            try:
+                fields = open(f"/proc/{self.pid}/stat", encoding="utf-8").read().split()
+                return float(fields[13]) + float(fields[14])
+            except (OSError, ValueError, IndexError):
+                return 0.0
+        return sysinfo.process_cpu_time(self.pid) * (
+            os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+        )
 
     def start(self) -> "ResourceMonitor":
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -107,23 +118,22 @@ class ResourceMonitor:
         return self
 
     def _run(self) -> None:
-        status_path = f"/proc/{self.pid}/status"
         while not self.stop_event.wait(self.interval):
             now = time.monotonic()
-            mem = _kv("/proc/meminfo")
-            avail = _num(mem.get("MemAvailable", ""))
-            st = _kv(status_path)
-            rss = _num(st.get("VmRSS", ""))
-            hwm = _num(st.get("VmHWM", ""))
-            vpeak = _num(st.get("VmPeak", ""))
-            state = st.get("State", "?").split()[0] if st.get("State") else "?"
+            mem = sysinfo.process_memory(self.pid)
+            avail = sysinfo.memory_mb().get("available_mb") * 1024
+            rss = hwm = vpeak = None
+            state = "?"
+            if mem is not None:
+                rss, hwm, vpeak = mem["rss_kb"], mem["hwm_kb"], mem["vpeak_kb"]
 
             total, idle = _cpu_jiffies()
             dtotal, didle = total - self._prev_total, idle - self._prev_idle
             cpu_load = (1 - didle / dtotal) * 100 if dtotal > 0 else 0.0
             proc_now = self._proc_jiffies()
             dproc = proc_now - self._prev_proc
-            dt = max(1e-6, (now - self._prev_t) * os.sysconf("SC_CLK_TCK"))
+            dt = max(1e-6, (now - self._prev_t) * (
+                os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100))
             proc_cpu = min(100.0 * self.cores, dproc / dt * 100)
 
             if avail is not None:
@@ -193,16 +203,16 @@ class ResourceMonitor:
 
 def monitor_command() -> dict:
     """Snapshot of current device state without a child process."""
-    mem = _kv("/proc/meminfo")
     total, idle = _cpu_jiffies()
     time.sleep(0.2)
     total2, idle2 = _cpu_jiffies()
     load = (1 - (idle2 - idle) / (total2 - total)) * 100 if total2 > total else 0.0
+    mem = sysinfo.memory_mb()
     return {
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "available_mb": round((_num(mem.get("MemAvailable", "")) or 0) / 1024, 1),
+        "available_mb": mem["available_mb"],
         "cpu_load_pct": round(load, 1),
         "cores": online_cores(),
-        "swap_mb": round((_num(mem.get("SwapTotal", "")) or 0) / 1024, 1),
+        "swap_mb": None,
         "note": "swap excluded from RAM budget",
     }

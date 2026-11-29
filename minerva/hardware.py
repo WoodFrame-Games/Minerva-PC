@@ -11,7 +11,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config, engines, store
+from . import config, engines, store, sysinfo
 
 PART_NAMES = {
     "0xd05": "Cortex-A55", "0xd41": "Cortex-A78", "0xd07": "Cortex-A57",
@@ -42,6 +42,14 @@ def _parse_range(text: str | None) -> list[int]:
 
 
 def cpuinfo() -> list[dict]:
+    if os.name == "nt":
+        # Windows: no /proc/cpuinfo - synthesize from host properties.
+        s = sysinfo.cpu_summary()
+        return [{
+            "id": i,
+            "model name": s["model"],
+            "Features": " ".join(s["features"]),
+        } for i in range(s["cores"])]
     cores: list[dict] = []
     current: dict = {}
     for line in Path("/proc/cpuinfo").read_text(encoding="utf-8",
@@ -114,7 +122,7 @@ def frequencies() -> dict:
 def accelerators() -> dict:
     """Detected runtime backends. Presence of a GPU node is NOT usability."""
     build = config.BUILD_DIR / "bin"
-    backend_libs = sorted(p.name for p in build.glob("libggml-*.so"))
+    backend_libs = sorted(p.name for p in build.glob("libggml-*.*"))
     gpu_nodes = sorted(glob.glob("/dev/dri/*") + glob.glob("/dev/kgsl*"))
     usable = []
     if any("vulkan" in lib.lower() for lib in backend_libs) and gpu_nodes:
@@ -132,7 +140,7 @@ def accelerators() -> dict:
 
 def runtime_capabilities() -> dict:
     caps = {
-        "root": os.geteuid() == 0,
+        "root": (False if os.name == "nt" else os.geteuid() == 0),
         "cgroups": os.path.isfile("/sys/fs/cgroup/memory.max"),
         "affinity_read": hasattr(os, "sched_getaffinity"),
         "affinity_write_tested": False,
@@ -163,10 +171,14 @@ def detect(save: bool = True) -> dict:
     cores = cpuinfo()
     online = online_cores()
     possible = possible_cores()
+    machine = (os.environ.get("PROCESSOR_ARCHITECTURE")
+               if os.name == "nt" else os.uname().machine)
+    device = machine if os.name == "nt" else (
+        f"{machine} {os.getenv('TERMUX_APP__APP_VERSION_NAME', '')}".strip())
     profile = {
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "device": f"{os.uname().machine} {os.getenv('TERMUX_APP__APP_VERSION_NAME', '')}".strip(),
-        "arch": os.uname().machine,
+        "device": device,
+        "arch": machine,
         "cores": len(possible),
         "online": online,
         "offline": sorted(set(possible) - set(online)),
@@ -178,11 +190,12 @@ def detect(save: bool = True) -> dict:
         "limits": telemetry_limits(),
         "swap_mb": None,
     }
-    meminfo = {}
-    for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-        key, _, value = line.partition(":")
-        if key == "SwapTotal" and value.strip().split():
-            profile["swap_mb"] = round(int(value.split()[0]) / 1024, 1)
+    if os.name != "nt":
+        for line in Path("/proc/meminfo").read_text(
+                encoding="utf-8").splitlines():
+            key, _, value = line.partition(":")
+            if key == "SwapTotal" and value.strip().split():
+                profile["swap_mb"] = round(int(value.split()[0]) / 1024, 1)
     if save:
         store.save_hardware_profile(profile)
     return profile
