@@ -154,6 +154,8 @@ def to_flags(config: dict, *, prompt: str, n_predict: int = 64,
     kv = config.get("kv_dtype", "f16")
     if kv != "f16":
         flags += ["--cache-type-k", kv, "--cache-type-v", kv]
+    if config.get("n_gpu_layers"):
+        flags += ["-ngl", str(config["n_gpu_layers"])]
     return flags
 
 
@@ -178,4 +180,6 @@ def to_server_flags(config: dict, *, port: int, host: str = "127.0.0.1") -> list
     kv = config.get("kv_dtype", "f16")
     if kv not in ("f16", "auto"):
         flags += ["-ctk", kv, "-ctv", kv]
+    if config.get("n_gpu_layers"):
+        flags += ["-ngl", str(config["n_gpu_layers"])]
     return flags

@@ -31,6 +31,16 @@ def _monitor(pid: int, stop: threading.Event, stats: dict) -> None:
             stats["max_rss_kb"] = max(stats["max_rss_kb"], mem["rss_kb"])
             stats["max_hwm_kb"] = max(stats["max_hwm_kb"], mem["hwm_kb"])
             stats["max_vpeak_kb"] = max(stats["max_vpeak_kb"], mem["vpeak_kb"])
+        if stats.get("want_gpu") and stats.get("gpu_samples", 0) % 50 == 0:
+            # nvidia-smi costs ~100ms per call; 1Hz is plenty because VRAM
+            # plateaus persist for the whole run once allocated
+            used = sysinfo.gpu_used_mb()
+            if used is not None:
+                stats["gpu_used_mb"] = used
+                stats["max_gpu_used_mb"] = max(
+                    stats.get("max_gpu_used_mb", 0.0), used)
+        if stats.get("want_gpu"):
+            stats["gpu_samples"] = stats.get("gpu_samples", 0) + 1
         avail = sysinfo.memory_mb()["available_mb"]
         if avail:
             stats["min_avail_kb"] = min(stats["min_avail_kb"], avail * 1024)
@@ -47,7 +57,8 @@ def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
 
     stats = {
         "samples": 0, "last_rss_kb": 0.0, "max_rss_kb": 0.0,
-        "max_hwm_kb": 0.0, "max_vpeak_kb": 0.0,
+        "max_hwm_kb": 0.0, "max_vpeak_kb": 0.0, "max_vram_kb": 0.0,
+        "want_gpu": bool(config.get("n_gpu_layers")),
         "min_avail_kb": float("inf"), "limit_error": None,
     }
     stop = threading.Event()
@@ -56,6 +67,8 @@ def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
     limit = sysinfo.MemoryLimit(
         handle=None, limit_mb=rlimit_as_mb or None
     )
+    gpu_baseline = (sysinfo.gpu_used_mb()
+                    if config.get("n_gpu_layers") else None)
     preexec = None
     if rlimit_as_mb and not sysinfo.IS_WINDOWS:
         preexec = limit.preexec
@@ -120,6 +133,10 @@ def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
         "peak_rss_mb": round(stats["max_rss_kb"] / 1024, 1),
         "peak_hwm_mb": round(stats["max_hwm_kb"] / 1024, 1),
         "peak_vsize_mb": round(stats["max_vpeak_kb"] / 1024, 1),
+        "peak_vram_mb": (round(max(0.0, stats.get("max_gpu_used_mb", 0.0)
+                               - (gpu_baseline or 0.0)), 1)
+                          if (config.get("n_gpu_layers")
+                              and gpu_baseline is not None) else None),
         "min_available_mb": (round(min_avail / 1024, 1)
                              if min_avail != float("inf") else None),
         "cap_error": stats.get("limit_error"),

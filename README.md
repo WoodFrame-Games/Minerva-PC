@@ -400,6 +400,54 @@ Live shrink behavior under a cap (same model):
   for this quant is ~1.0 GB and MINERVA says so instead of lying.
   Advice printed: smaller quantization (Q2_K/Q3_K_M).
 
+## GPU offload (NVIDIA/Vulkan) - RAM floor goes lower, speed goes 5-10x
+
+A discrete GPU changes the RAM answer: offloaded weights stop living in
+system RAM. `pc tune` detects the adapter (registry: exact VRAM size,
+not the 4 GB-capped WMI value) and puts GPU rungs FIRST on the ladder.
+
+Build a GPU-capable engine (this box: Vulkan via msys2, CUDA not
+installed; CPU build in `build/` stays untouched):
+
+```bash
+pacman -S --needed mingw-w64-ucrt-x86_64-shaderc \
+    mingw-w64-ucrt-x86_64-spirv-headers mingw-w64-ucrt-x86_64-spirv-tools
+cmake -S llama.cpp -B build-vulkan -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DGGML_VULKAN=ON -DGGML_CPU=ON -DLLAMA_BUILD_SERVER=ON \
+      -DCMAKE_C_COMPILER=C:/msys64/ucrt64/bin/gcc.exe \
+      -DCMAKE_CXX_COMPILER=C:/msys64/ucrt64/bin/g++.exe
+cmake --build build-vulkan --target llama-cli llama-server
+```
+
+Measured (RTX 5060 8 GB, Qwen2.5-1.5B Q4_K_M, ctx 2048, FA on, 8
+threads; llama-cli for the first row, llama-server for the other two,
+VRAM via nvidia-smi over the server lifetime):
+
+| config | peak RSS | commit | engine VRAM | gen t/s |
+|--------|---------:|-------:|------------:|--------:|
+| stock baseline (ctx 32768, mmap, f16 KV) | 2505 MB | 2468 MB | - | 26.2 |
+| MINERVA CPU floor (ctx 2048, `-lm none`) | 1066 MB | 1125 MB | - | 27.7 |
+| MINERVA GPU, `-lm none` (llama-cli) | **923 MB** | 1382 MB | ~2.5 GB abs | 123.1 |
+| MINERVA GPU, `-lm none` (llama-server) | **863 MB** | 1450 MB | ~1069 MB over background | 150-250 |
+| MINERVA GPU, mmap (llama-server) | 1246 MB | 1265 MB | ~1080 MB over background | 150-300 |
+
+* Auto-tune with no explicit budget picks the GPU rung immediately:
+  `--budget-mb` unset -> probe cap 14291 MB -> ACCEPT gpu=999 at
+  923 MB RSS, quality 1.0.
+* With `-lm none` the host only holds the staging copy during load; after
+  upload the weights live on the GPU alone - that is the RAM floor win.
+* VRAM accounting honesty (documented, not worked around): on this box
+  per-process VRAM is NOT observable - PDH never publishes the Vulkan
+  process under "GPU Process Memory", NVML `usedGpuMemory` answers
+  NOT_AVAILABLE for graphics processes, and `nvmlDeviceGetMemoryInfo`
+  reports used=0 while `nvidia-smi` shows 2.5 GB at the same instant.
+  MINERVA samples `nvidia-smi` (1 Hz, VRAM plateaus) and reports the
+  absolute value plus the delta over the pre-run baseline.
+* The job-object cap still applies to system commit; under an explicit
+  tight `--budget-mb` the GPU staging copy (transient ~1.1 GB commit)
+  dies like every other rung, and the ladder falls back to CPU mmap
+  floor logic - bounds stay honest across CPUs.
+
 ## MINERVA 7.0 — inference intelligence
 
 Deterministic query analysis, model routing from measured results,

@@ -5,6 +5,7 @@ Run anywhere; the Windows-specific behavioral tests only execute on nt
 (shape of sysinfo/probe output) run everywhere.
 """
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -138,6 +139,26 @@ class MemoryLimitTests(unittest.TestCase):
         proc, _ = self._spawn(self.CODE_BIG, None)
         proc.wait()
         self.assertEqual(proc.returncode, 0)
+
+
+@unittest.skipUnless(IS_WIN, "GPU probing is Windows-only")
+class GpuTests(unittest.TestCase):
+    def test_registry_adapter(self):
+        adapters = sysinfo.gpu_adapters_registry()
+        self.assertTrue(adapters)
+        self.assertTrue(all(a["dedicated_mb"] > 0 for a in adapters))
+
+    @unittest.skipUnless(shutil.which("nvidia-smi"),
+                         "nvidia-smi not on PATH")
+    def test_gpu_used_mb(self):
+        used = sysinfo.gpu_used_mb()
+        self.assertIsNotNone(used)
+        self.assertGreater(used, 0)
+
+    def test_no_gpu_functions_never_raise(self):
+        # must return None/[] rather than raise on any host
+        self.assertTrue(sysinfo.gpu_process_mb(999999) is None
+                        or isinstance(sysinfo.gpu_process_mb(999999), float))
 
 
 if __name__ == "__main__":

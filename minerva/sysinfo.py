@@ -4,8 +4,9 @@ One API for both platforms so the rest of MINERVA stays platform-blind:
 
     memory_mb()                  -> {"total_mb", "available_mb", "free_mb"}
     process_memory(pid)          -> {"rss_kb", "hwm_kb", "vpeak_kb"} or None
-    write_pid_status(pid)        -> raw text lines, POSIX-compatible shape
-    set_job_memory_limit(h, mb)  -> hard address-space cap for a live process
+    gpu_nvml_memory()            -> [{"device","total_mb","used_mb"}] (NVML)
+    gpu_adapters_registry()      -> [{"name","dedicated_mb"}] (registry)
+    MemoryLimit                  -> hard memory cap for a live process
 
 Windows notes:
   * GlobalMemoryStatusEx gives MemAvailable-equivalent (ullAvailPhys does NOT
@@ -15,6 +16,10 @@ Windows notes:
     reports max(PrivateUsage, PeakPagefileUsage).
   * Job objects cap committed memory the same way RLIMIT_AS caps address
     space from the child's point of view; enforced without root.
+  * Per-process VRAM is NOT observable per-pid on this Windows: PDH never
+    publishes our Vulkan process in "GPU Process Memory", and NVML reports
+    usedGpuMemory=NOT_AVAILABLE for graphics processes. The honest metric
+    is adapter-level usage (gpu_used_mb) taken as a delta over the run.
 """
 from __future__ import annotations
 
@@ -23,6 +28,7 @@ import ctypes.util
 import os
 import struct
 import sys
+import time
 
 IS_WINDOWS = os.name == "nt"
 
@@ -393,6 +399,182 @@ def process_cpu_time(pid: int) -> float:
         return (ticks(kernel) + ticks(user)) / 1e7
     finally:
         k32.CloseHandle(handle)
+
+
+# --------------------------------------------------------------------------
+# GPU memory (Windows): adapter total (DXGI) + per-process usage (PDH)
+# --------------------------------------------------------------------------
+
+class _PDH_FMT_COUNTERVALUE(ctypes.Structure):
+    _fields_ = [("CStatus", ctypes.c_ulong), ("longValue", ctypes.c_long)]
+
+
+_PDH_FMT_LONG = 0x00000100
+_PDH_MORE_DATA = 0x800007D0
+
+
+def gpu_process_mb(pid: int) -> float | None:
+    """Dedicated VRAM used by one process, via the Task-Manager PDH counters.
+
+    The instance name is `pid_<pid>_luid_0x...` (LUID suffix), and PDH does
+    NOT accept wildcards in PdhAdd*Counter - the exact instance must be
+    enumerated first. Returns None when the process has no GPU context
+    yet (or is gone); never raises.
+    """
+    if not IS_WINDOWS:
+        return None
+    pdh = ctypes.WinDLL("pdh.dll")
+
+    class _V(ctypes.Structure):
+        _fields_ = [("CStatus", ctypes.c_ulong), ("longValue", ctypes.c_long)]
+
+    instances = _pdh_enum_instances(pdh, "GPU Process Memory")
+    name = next((i for i in instances if i.startswith(f"pid_{pid}_")), None)
+    if name is None:
+        # the provider may not know the pid yet - one quick re-enumeration
+        time.sleep(0.05)
+        name = next((i for i in _pdh_enum_instances(pdh, "GPU Process Memory")
+                     if i.startswith(f"pid_{pid}_")), None)
+    if name is None:
+        return None
+    path = f"\\GPU Process Memory({name})\\Dedicated Usage"
+    query = ctypes.c_void_p()
+    counter = ctypes.c_void_p()
+    if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0:
+        return None
+    try:
+        if pdh.PdhAddEnglishCounterW(query, path, 0,
+                                     ctypes.byref(counter)) != 0:
+            return None
+        # the instance was just enumerated; one collect registers, another
+        # samples (a fresh instance can still answer NO_INSTANCE the first
+        # time around)
+        val = _PDH_FMT_COUNTERVALUE()
+        for attempt in range(2):
+            if pdh.PdhCollectQueryData(query) != 0:
+                if attempt == 0:
+                    time.sleep(0.05)
+                    continue
+                return None
+            status = pdh.PdhGetFormattedCounterValue(
+                ctypes.byref(counter), _PDH_FMT_LONG, None, ctypes.byref(val))
+            if status in (0, _PDH_MORE_DATA) and val.CStatus == 0:
+                return round(val.longValue / _MB, 1)
+            time.sleep(0.05)
+        return None
+    finally:
+        if counter:
+            pdh.PdhRemoveCounter(counter)
+        pdh.PdhCloseQuery(query)
+
+
+def gpu_adapters_registry() -> list[dict]:
+    """Adapters with dedicated VRAM read from the device-class registry.
+
+    DXGI EnumAdapters is unreliable in-process here, and WMI AdapterRAM
+    caps at 4 GB (useless on an 8 GB card). The GPU class key carries
+    HardwareInformation.qwMemorySize (REG_BINARY, u64 bytes) plus the
+    driver-visible name.
+    """
+    if not IS_WINDOWS:
+        return []
+    import winreg
+
+    root = (r"SYSTEM\CurrentControlSet\Control\Class"
+            r"\{4d36e968-e325-11ce-bfc1-08002be10318}")
+    out: list[dict] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root) as base:
+            for i in range(16):
+                try:
+                    with winreg.OpenKey(base, f"{i:04d}") as sub:
+                        try:
+                            name = str(winreg.QueryValueEx(sub, "DriverDesc")[0])
+                        except OSError:
+                            continue
+                        try:
+                            raw = winreg.QueryValueEx(
+                                sub, "HardwareInformation.qwMemorySize")[0]
+                            if isinstance(raw, bytes):
+                                raw = int.from_bytes(raw[:8], "little")
+                            out.append({
+                                "name": name,
+                                "dedicated_mb": round(int(raw) / _MB, 1),
+                            })
+                        except OSError:
+                            continue
+                except OSError:
+                    break
+    except OSError:
+        return []
+    return out
+
+
+def _pdh_enum_instances(pdh, obj: str) -> list[str]:
+    """Instance names of a PDH object (multi-sz, two-call sizing dance)."""
+    sz = ctypes.c_ulong(0)
+    sz2 = ctypes.c_ulong(0)
+    # the sizing call reports PDH_INSUFFICIENT_BUFFER together with the
+    # sizes it needs - that is success, not failure
+    pdh.PdhEnumObjectItemsW(None, None, obj, None, ctypes.byref(sz),
+                            None, ctypes.byref(sz2), 0, 0)
+    if sz2.value < 2:
+        return []
+    cbuf = ctypes.create_unicode_buffer(sz.value or 1)
+    ibuf = ctypes.create_unicode_buffer(sz2.value)
+    pdh.PdhEnumObjectItemsW(None, None, obj, cbuf, ctypes.byref(sz),
+                            ibuf, ctypes.byref(sz2), 0, 0)
+    raw = ibuf.value.split("\x00")
+    return [r for r in raw if r]
+
+
+def gpu_used_mb() -> float | None:
+    """Adapter VRAM currently in use, summed over devices.
+
+    Source: nvidia-smi. It was chosen after the alternatives lied on this
+    box: PDH never published our Vulkan process in "GPU Process Memory",
+    and NVML's nvmlDeviceGetMemoryInfo answered used=0 while nvidia-smi
+    showed 2.5 GB at the same instant (WDDM accounting gap). Returns None
+    without nvidia-smi or without an NVIDIA GPU.
+    """
+    if not IS_WINDOWS:
+        return None
+    import shutil
+    import subprocess
+
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    try:
+        out = subprocess.run(
+            [smi, "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except Exception:
+        return None
+    if out.returncode != 0:
+        return None
+    total = 0.0
+    got = False
+    for line in (out.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            total += float(line)
+            got = True
+        except ValueError:
+            continue
+    return round(total, 1) if got else None
+
+
+def gpu_nvml_memory() -> list[dict]:
+    """Adapter inventory (name + total VRAM) for the host.
+
+    Registry first (HardwareInformation.qwMemorySize is exact; WMI
+    AdapterRAM caps at 4 GB and lies on bigger cards).
+    """
+    return gpu_adapters_registry()
 
 
 def cpu_count() -> int:

@@ -36,14 +36,19 @@ class Server:
         self.watcher: threading.Thread | None = None
         self.stats = {
             "max_rss_kb": 0.0, "max_hwm_kb": 0.0, "max_vpeak_kb": 0.0,
+            "max_vram_kb": 0.0,
         }
         self.load_s: float | None = None
         self._cmd: list[str] = []
+        self._gpu_baseline: float | None = None
 
     def start(self, timeout: int = 300) -> None:
+        from . import sysinfo
         self._cmd = [self.bin] + planner.to_server_flags(
             self.config, port=self.port
         )
+        self._gpu_baseline = (sysinfo.gpu_used_mb()
+                              if self.config.get("n_gpu_layers") else None)
         t0 = time.monotonic()
         self.proc = subprocess.Popen(
             self._cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -66,16 +71,22 @@ class Server:
 
     def _monitor(self) -> None:
         from . import sysinfo
+        n = 0
         while not self.stop_event.wait(0.02) and self.proc:
             mem = sysinfo.process_memory(self.proc.pid)
-            if mem is None:
-                continue
-            self.stats["max_rss_kb"] = max(self.stats["max_rss_kb"],
-                                           mem["rss_kb"])
-            self.stats["max_hwm_kb"] = max(self.stats["max_hwm_kb"],
-                                           mem["hwm_kb"])
-            self.stats["max_vpeak_kb"] = max(self.stats["max_vpeak_kb"],
-                                             mem["vpeak_kb"])
+            if mem is not None:
+                self.stats["max_rss_kb"] = max(self.stats["max_rss_kb"],
+                                               mem["rss_kb"])
+                self.stats["max_hwm_kb"] = max(self.stats["max_hwm_kb"],
+                                               mem["hwm_kb"])
+                self.stats["max_vpeak_kb"] = max(self.stats["max_vpeak_kb"],
+                                                 mem["vpeak_kb"])
+            if n % 50 == 0:
+                used = sysinfo.gpu_used_mb()
+                if used is not None:
+                    self.stats["max_vram_kb"] = max(
+                        self.stats["max_vram_kb"], used * 1024)
+            n += 1
 
     def chat(self, prompt: str, n_predict: int = 16, *,
              stream: bool = True, timeout: int = 300) -> dict:
@@ -142,10 +153,14 @@ class Server:
                 self.proc.wait(timeout=5)
 
     def metrics(self) -> dict:
+        baseline = self._gpu_baseline or 0.0
+        vram = (round(max(0.0, self.stats["max_vram_kb"] / 1024 - baseline), 1)
+                if self._gpu_baseline is not None else None)
         return {
             "rss_mb": round(self.stats["max_rss_kb"] / 1024, 1),
             "hwm_mb": round(self.stats["max_hwm_kb"] / 1024, 1),
             "vpeak_mb": round(self.stats["max_vpeak_kb"] / 1024, 1),
+            "vram_mb": vram,
         }
 
 

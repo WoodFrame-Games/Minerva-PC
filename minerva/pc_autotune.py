@@ -29,7 +29,7 @@ class Candidate:
     """One rung of the ladder. Predicted RAM decides the order."""
 
     def __init__(self, ctx: int, kv: str, *, mmap: bool, batch: int,
-                 ubatch: int, threads: int, why: str):
+                 ubatch: int, threads: int, why: str, gpu: int = 0):
         self.ctx = ctx
         self.kv = kv
         self.mmap = mmap
@@ -37,6 +37,7 @@ class Candidate:
         self.ubatch = ubatch
         self.threads = threads
         self.why = why
+        self.gpu = gpu
 
     def predicted_rss(self, info: dict) -> float:
         return planner.estimate_rss_mb(
@@ -55,6 +56,7 @@ class Candidate:
             "ubatch": self.ubatch,
             "flash_attn": True,
             "mmap": self.mmap,
+            "n_gpu_layers": self.gpu,
             "safety": planner.DEFAULT_SAFETY,
             "reserve_mb": planner.DEFAULT_RESERVE_MB,
             "overhead_mb": planner.COMPUTE_OVERHEAD_MB,
@@ -63,20 +65,31 @@ class Candidate:
         }
 
     def label(self) -> str:
+        g = f" gpu={self.gpu:>3}" if self.gpu else " gpu=  0"
         return (f"ctx={self.ctx:>5} kv={self.kv:>4} "
-                f"b={self.batch:>3}/{self.ubatch:>3} t={self.threads:>2} "
+                f"b={self.batch:>3}/{self.ubatch:>3} t={self.threads:>2}{g} "
                 f"lm={'mmap' if self.mmap else 'none'} ({self.why})")
 
 
 def build_ladder(info: dict, cores: int, *, threads: int | None = None,
-                 max_ctx: int = 2048) -> list[Candidate]:
-    """Quality-first ladder: big/accurate first, floor last.
+                 max_ctx: int = 2048, gpu: bool = False) -> list[Candidate]:
+    """Quality-first ladder: cheapest-RAM first, floor last.
 
     Order matters twice - it is both the search order (first success wins)
     and the shrink path when the cap kills a run.
     """
     t = threads or max(2, min(cores - 2, 8))
     ladder: list[Candidate] = []
+    if gpu:
+        # Offload leaves system RAM almost untouched - first rungs when a
+        # discrete GPU exists. gpu=999 = every layer offloaded.
+        for ctx, why in ((max_ctx, "gpu full offload"),
+                         (max(128, max_ctx // 4), "gpu + minimal ctx")):
+            for kv in ("f16", "q8_0"):
+                ladder.append(Candidate(
+                    ctx, kv, mmap=False, batch=min(512, ctx),
+                    ubatch=min(128, max(32, ctx // 4)), threads=t,
+                    gpu=999, why=why))
     for ctx in (max_ctx, max_ctx // 2, max(128, max_ctx // 4)):
         for kv in ("f16", "q8_0"):
             ladder.append(Candidate(
@@ -130,7 +143,9 @@ def optimize(model: str, *, bin_path: str, prompt: str,
     avail = probed["memory"]["available_mb"]
     cap = budget_mb or max(0, int((avail - reserve_mb)
                                   * planner.DEFAULT_SAFETY))
-    ladder = build_ladder(info, cores, threads=threads, max_ctx=max_ctx)
+    has_gpu = bool(sysinfo.gpu_adapters_registry())
+    ladder = build_ladder(info, cores, threads=threads, max_ctx=max_ctx,
+                          gpu=has_gpu)
 
     def _peak(r: dict) -> float:
         if target == "commit":
@@ -163,6 +178,8 @@ def optimize(model: str, *, bin_path: str, prompt: str,
             "peak_rss_mb": r.get("peak_rss_mb"),
             "peak_hwm_mb": r.get("peak_hwm_mb"),
             "peak_vsize_mb": r.get("peak_vsize_mb"),
+            "peak_vram_mb": r.get("peak_vram_mb"),
+            "gpu_layers": cand.gpu,
             "target": target, "target_peak_mb": round(peak, 1),
             "cap_error": r.get("cap_error"),
             "gen_tps": r.get("gen_tps"),
@@ -170,6 +187,7 @@ def optimize(model: str, *, bin_path: str, prompt: str,
             "quality": score,
             "answer": r.get("answer", ""),
             "ctx": cand.ctx, "kv": cand.kv, "mmap": cand.mmap,
+            "gpu_layers": cand.gpu,
             "batch": cand.batch, "ubatch": cand.ubatch,
             "threads": cand.threads,
         }
@@ -198,7 +216,8 @@ def optimize(model: str, *, bin_path: str, prompt: str,
     result = {
         "model": model, "bin": bin_path, "prompt": prompt,
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "host": {"cores": cores, "available_mb": avail},
+        "host": {"cores": cores, "available_mb": avail,
+                 "gpu": sysinfo.gpu_adapters_registry()},
         "cap_mb": cap, "budget_source": "flag" if budget_mb else "probe",
         "target": target,
         "attempts": attempts,
