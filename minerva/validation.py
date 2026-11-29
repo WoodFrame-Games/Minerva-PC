@@ -73,6 +73,8 @@ def same_context(model: str = DEFAULT_MODEL, ctx: int = 2048,
             "gen_tps": _med([r["gen_tps"] for r in rows
                              if r.get("gen_tps") is not None]),
             "quality": quality.median_known(r["quality"] for r in rows),
+            "quality_known": sum(1 for r in rows if r.get("quality") is not None),
+            "quality_total": len(rows),
             "kv_dtype": cfg["kv_dtype"],
             "mmap": cfg.get("mmap", True),
             "fa": cfg.get("flash_attn", False),
@@ -81,7 +83,7 @@ def same_context(model: str = DEFAULT_MODEL, ctx: int = 2048,
         _save("same_context", engine, model, cfg, metrics)
         print(f"[samectx] {engine:<8} ctx={ctx} rss={metrics['rss_mb']} "
               f"hwm={metrics['hwm_mb']} peak={metrics['vpeak_mb']} "
-              f"t/s={metrics['gen_tps']} q={metrics['quality']}")
+              f"t/s={metrics['gen_tps']} q={quality.label(metrics['quality'], metrics['quality_known'], metrics['quality_total'])}")
     b, m = result["baseline"], result["MINERVA"]
     delta = ("n/a" if m["quality"] is None or b["quality"] is None
              else f"{m['quality'] - b['quality']:+.3f}")
@@ -131,6 +133,8 @@ def models_sweep(models: list[str] | None = None, *, ctx: int = 1024,
                 "prefill_ms": _med([v["prefill"] for v in values]),
                 "decode_ms": _med([v["decode"] for v in values]),
                 "quality": quality.median_known(v["q"] for v in values),
+                "quality_known": sum(1 for v in values if v["q"] is not None),
+                "quality_total": len(values),
             }
             result[f"{name}/{engine}"] = metrics
             _save("models", f"{engine}/{info['quant']}", model, cfg, metrics)
@@ -169,6 +173,7 @@ def quality_sweep(model: str | None = None, n: int = 200, repeats: int = 5,
                 "repeats": 2 if cold else repeats,
                 "quality": round(sum(known) / len(known), 4) if known else None,
                 "quality_known": len(known),
+                "quality_total": len(rows),
                 "ttft_s": _med([r["ttft_s"] or 0 for r in rows]),
                 "prefill_ms": _med([r["prompt_ms"] or 0 for r in rows]),
                 "decode_ms": _med([r["predicted_ms"] or 0 for r in rows]),

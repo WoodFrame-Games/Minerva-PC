@@ -5,7 +5,7 @@ import json
 import statistics
 import time
 
-from . import orchestrator, store
+from . import orchestrator, quality, store
 
 # Objective: exact numeric answer. Heuristic: keyword presence.
 OBJECTIVE = [
@@ -81,8 +81,10 @@ def compare(*, modes=("direct", "routed", "cascade"),
             "mode": mode, "queries": len(rows),
             "objective_accuracy": round(
                 statistics.mean(objective), 3) if objective else None,
+            "objective_known": len(objective),
             "heuristic_score": round(
                 statistics.mean(heuristic), 3) if heuristic else None,
+            "heuristic_known": len(heuristic),
             "latency_s": round(statistics.median(
                 [r["latency_s"] for r in rows]), 3),
             "rss_mb": round(statistics.median(
@@ -94,8 +96,14 @@ def compare(*, modes=("direct", "routed", "cascade"),
         }
         results[mode] = summary
         store.save_validation("routing_compare", mode, "all", {}, summary)
-        print(f"[route7] {mode:<8} obj={summary['objective_accuracy']} "
-              f"heur={summary['heuristic_score']} "
+        obj_label = quality.label(summary["objective_accuracy"],
+                                  summary["objective_known"],
+                                  summary["objective_known"])
+        heur_label = quality.label(summary["heuristic_score"],
+                                   summary["heuristic_known"],
+                                   summary["heuristic_known"])
+        print(f"[route7] {mode:<8} obj={obj_label} "
+              f"heur={heur_label} "
               f"lat={summary['latency_s']}s RSS={summary['rss_mb']} "
               f"fallback={summary['fallback_rate']} errors={summary['errors']}")
     return results

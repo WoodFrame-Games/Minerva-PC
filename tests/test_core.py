@@ -106,6 +106,25 @@ class QualityTests(unittest.TestCase):
             self.assertNotEqual(quality.score_pair(p, answer), 1.0, answer)
         self.assertEqual(quality.score_pair(p, "1/3"), 1.0)
 
+    def test_nonsense_is_failure(self):
+        p = "What is 2+2? Answer with just the number."
+        for answer in ("@@@@ the the the", "", "Paris Paris Paris"):
+            self.assertEqual(quality.score_pair(p, answer), 0.0, answer)
+
+    def test_common_answer_forms(self):
+        p = "What is 2+2? Answer with just the number."
+        for answer in ("The answer is: 4", "The result is 4",
+                       "4\nBecause 2+2=4"):
+            self.assertEqual(quality.score_pair(p, answer), 1.0, answer)
+
+    def test_keyword_negation(self):
+        p = "What is the capital of France? Answer with one word."
+        self.assertEqual(quality.score_pair(p, "It is not Paris"), 0.0)
+
+    def test_quality_label(self):
+        self.assertEqual(quality.label(1.0, 1, 4), "1 (1/4)")
+        self.assertEqual(quality.label(None, 0, 3), "n/a (0/3)")
+
     def test_result_equal_to_an_operand(self):
         for expr, result in (("4/2", "2"), ("4-2", "2"), ("6-3", "3"),
                              ("2*1", "2"), ("3*1", "3"), ("0+5", "5"),
@@ -117,8 +136,9 @@ class QualityTests(unittest.TestCase):
 
     def test_free_text_is_unknown(self):
         p = "What is 2+2? Answer with just the number."
-        for answer in ("It is not 4", "4 or maybe 5", "2*2=4", "2+2", ""):
+        for answer in ("It is not 4", "4 or maybe 5", "2*2=4", "2+2"):
             self.assertIsNone(quality.score_pair(p, answer), answer)
+        self.assertEqual(quality.score_pair(p, ""), 0.0)
 
     def test_decimal_and_thousands(self):
         for expr, answer in (("0.001+0", "0,001"), ("1000+1000", "2,000"),

@@ -139,7 +139,8 @@ def _safe_expr(expr: str) -> float | None:
 # Strict answer grammar for arithmetic prompts. Anything outside it is
 # "unknown" (None): no attempt to interpret free-form sentences.
 _INTRO = re.compile(
-    r"^(?:the answer is|answer is|answer:|it is|it's|result:|ответ:)\s*"
+    r"^(?:the answer is|answer is|answer|it is|it's|"
+    r"the result is|result is|result|ответ)\s*:?\s*"
 )
 _ANSWER_TO = re.compile(r"^the answer to (.+?) is\s+(.+)$")
 _NUMBER = re.compile(
@@ -178,13 +179,26 @@ def _strict_value(answer: str, expression: str,
             text = parts[1]
     text = text.strip("*` ")
 
-    if _NUMBER.fullmatch(text):
-        return _parse_number(text)
-    fraction = _FRACTION.fullmatch(text)
-    # A fraction counts only when the result is not a whole number, so
-    # repeating "8/4" is not accepted as the answer to 8/4.
-    if fraction and not expected.is_integer() and int(fraction.group(2)):
-        return int(fraction.group(1)) / int(fraction.group(2))
+    def parse_one(candidate: str):
+        candidate = candidate.strip("*` \n").rstrip(".! ").strip("*` ")
+        if _NUMBER.fullmatch(candidate):
+            return _parse_number(candidate)
+        fraction = _FRACTION.fullmatch(candidate)
+        # A fraction counts only for non-integer results, so repeating
+        # "8/4" is not accepted as the answer to 8/4.
+        if fraction and not expected.is_integer() and int(fraction.group(2)):
+            return int(fraction.group(1)) / int(fraction.group(2))
+        return None
+
+    parsed = parse_one(text)
+    if parsed is not None:
+        return parsed
+    # "4\nThe sky is blue because..." is a normal model answer.
+    if "\n" in text:
+        for line in text.splitlines():
+            parsed = parse_one(line)
+            if parsed is not None:
+                return parsed
     return None
 
 
@@ -203,12 +217,28 @@ def score_pair(prompt: str, answer: str) -> float | None:
             expression = re.sub(r"\s+", "", normalized)
             stated = _strict_value(answer, expression, value)
             if stated is None:
-                return None
+                # No digits at all means the model produced nonsense - a real
+                # failure, not merely an unparseable answer. Free-form text
+                # containing numbers stays "unknown" to avoid false failures.
+                return 0.0 if not re.search(r"\d", answer or "") else None
             return float(abs(stated - value) < 1e-6)
     for case_prompt, keywords in list(CASES) + dataset(300):
         if case_prompt == prompt:
+            # Keyword probes are heuristic; at least reject explicit negation.
+            if re.search(r"\b(?:not|never)\b|\bне\b", text):
+                return 0.0
             return float(any(_has_token(text, k) for k in keywords))
     return None
+
+
+def label(score: float | None, known: int | None = None,
+          total: int | None = None) -> str:
+    """Human-readable quality with the number of graded answers."""
+    if score is None:
+        return f"n/a (0/{total})" if total else "n/a"
+    if known is None or total is None:
+        return f"{score:g}"
+    return f"{score:g} ({known}/{total})"
 
 
 def median_known(scores) -> float | None:

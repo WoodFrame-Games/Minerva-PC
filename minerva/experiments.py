@@ -26,6 +26,8 @@ def _aggregate(rows: list[dict]) -> dict:
         "rss_mb": round(statistics.median(r["peak_rss_mb"] for r in ok), 1),
         "gen_tps": round(statistics.median(tps), 2) if tps else None,
         "quality": quality.median_known(r["quality"] for r in ok),
+        "quality_known": sum(1 for r in ok if r.get("quality") is not None),
+        "quality_total": len(ok),
         "elapsed_s": round(statistics.median(r["elapsed_s"] for r in ok), 1),
     }
 
@@ -38,7 +40,8 @@ def _print_table(title: str, groups: dict[str, dict]) -> None:
             print(f"{name:<22} {'--':>9} {'--':>7} {'--':>8} {0:>6}")
             continue
         tps = agg["gen_tps"] if agg["gen_tps"] is not None else 0.0
-        q = "n/a" if agg["quality"] is None else agg["quality"]
+        q = quality.label(agg["quality"], agg.get("quality_known"),
+                          agg.get("quality_total"))
         print(f"{name:<22} {agg['rss_mb']:>9} {tps:>7} "
               f"{q:>8} {agg['ok']:>6}")
 

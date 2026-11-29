@@ -37,6 +37,8 @@ FRACTION_OK = [
     "1/3", "1/3.", "The answer is 1/3", "It is 1/3.",
     "It's 1/3", "Ответ: 1/3",
 ]
+NONSENSE = ["@@@@ the the the", "", "Paris Paris Paris"]
+COMMON_FORMS = ["The answer is: 4", "The result is 4", "4\nBecause 2+2=4"]
 FRACTION_BAD = [
     "-1/3", "It is not 1/3", "Definitely not 1/3.",
     "I cannot compute 1/3.", "What is 1/3", "1/3 = ?",
@@ -68,6 +70,17 @@ def main() -> int:
     for answer in FRACTION_BAD:
         if quality.score_pair(prompt, answer) == 1.0:
             failures.append(f"fraction must not pass: {answer}")
+
+    arith = "What is 2+2? Answer with just the number."
+    for answer in NONSENSE:
+        if quality.score_pair(arith, answer) != 0.0:
+            failures.append(f"nonsense not rejected: {answer!r}")
+    for answer in COMMON_FORMS:
+        if quality.score_pair(arith, answer) != 1.0:
+            failures.append(f"common form not accepted: {answer!r}")
+    if quality.score_pair("What is the capital of France? Answer with one word.",
+                          "It is not Paris") != 0.0:
+        failures.append("keyword negation not rejected")
 
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "ctx.json"
