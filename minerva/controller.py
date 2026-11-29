@@ -62,11 +62,17 @@ class AdaptiveController:
             print(f"[MINERVA/{level}] {message}")
 
     def _recommend(self, force_cheaper: bool = False) -> dict:
-        decision = self.budget.recommend()
-        cfg = dict(decision["config"])
+        if force_cheaper:
+            # Cheapen the CURRENT config cumulatively. A fresh recommendation
+            # would return the same config on every fallback attempt.
+            base = dict(getattr(self, "config", None)
+                        or self.budget.recommend()["config"])
+        else:
+            base = dict(self.budget.recommend()["config"])
+        cfg = dict(base)
         cfg["seed"] = 42
         if force_cheaper:
-            cfg["ctx"] = max(256, int(cfg.get("ctx", 1024)) // 2)
+            cfg["ctx"] = max(128, int(cfg.get("ctx", 1024)) // 2)
             cfg["kv_dtype"] = "q8_0" if cfg.get("kv_dtype") == "f16" else cfg.get("kv_dtype")
             cfg["batch"] = min(cfg.get("batch", 512), 128)
             cfg["ubatch"] = min(cfg.get("ubatch", 128), 32)

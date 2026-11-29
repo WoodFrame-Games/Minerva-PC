@@ -75,6 +75,20 @@ class QualityTests(unittest.TestCase):
         for answer in ("2+2", "2+2 = ?", "I don't know what 2+2 is."):
             self.assertEqual(quality.score_pair(p, answer), 0.0, answer)
 
+    def test_russian_arithmetic(self):
+        p = "Сколько будет 2+2? Ответь числом."
+        self.assertEqual(quality.score_pair(p, "2+2=4"), 1.0)
+        self.assertEqual(quality.score_pair(p, "4"), 1.0)
+
+    def test_word_arithmetic_echo(self):
+        p = "What is 3 times 3? Answer with just the number."
+        self.assertEqual(quality.score_pair(p, "3x3=9"), 1.0)
+        self.assertEqual(quality.score_pair(p, "9"), 1.0)
+
+    def test_thousands_separator(self):
+        self.assertTrue(quality._has_token("2,000", "2000"))
+        self.assertTrue(quality._has_token("2.5", "2.5"))
+
     def test_fraction_phrased_answer(self):
         p = "What is 1/3? Answer with just the number."
         for answer in ("The answer is 1/3", "It is 1/3.",
@@ -159,7 +173,8 @@ class AnalyzerTests(unittest.TestCase):
                      "Можешь перевести мне деньги?",
                      "Переведи Пете 500 рублей",
                      "Нужно перевести 500 рублей другу",
-                     "перевести стрелки часов"):
+                     "перевести стрелки часов",
+                     "сделай перевод долларов"):
             self.assertNotEqual(query_analyzer.analyze(
                 text, save=False)["task_type"], "translation", text)
 
@@ -172,6 +187,10 @@ class AnalyzerTests(unittest.TestCase):
     def test_decided_to_buy_not_reasoning(self):
         a = query_analyzer.analyze("Я решил купить собаку", save=False)
         self.assertNotEqual(a["task_type"], "reasoning")
+
+    def test_russian_coding(self):
+        a = query_analyzer.analyze("код не компилируется", save=False)
+        self.assertEqual(a["task_type"], "coding")
 
     def test_fix_alone_not_coding(self):
         a = query_analyzer.analyze("fix this (please)", save=False)
@@ -292,6 +311,21 @@ class DialogueTests(unittest.TestCase):
             dialogue.save(p, [], {"path": "keep-me"})
             raw = json.loads(p.read_text(encoding="utf-8"))
         self.assertEqual(raw["path"], "keep-me")
+
+
+class CheapenTests(IsolatedDB):
+    def test_fallback_is_cumulative(self):
+        from minerva.unified_controller import UnifiedController
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "m.gguf"
+            GgufTests._minimal_gguf(self, p)
+            c = UnifiedController(str(p), adapter=object())
+            first = c.config.get("ctx")
+            a = c._recommend(force_cheaper=True)
+            b = dict(a); c.config = a
+            second = c._recommend(force_cheaper=True)
+        self.assertLess(a["ctx"], first)
+        self.assertLess(second["ctx"], a["ctx"])
 
 
 class RecoveryTests(IsolatedDB):

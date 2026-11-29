@@ -13,7 +13,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Syntax check (Python)
-        run: python3 -m compileall -q minerva tests
+        run: python3 -m compileall -q minerva tests tools
       - name: Syntax check (shell)
         run: bash -n build_llama.sh bin/minerva
       - name: Unit tests

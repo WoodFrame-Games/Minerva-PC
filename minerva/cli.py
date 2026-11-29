@@ -190,7 +190,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cmd == "analyze":
-        info = gguf.analyze(args.model)
+        try:
+            info = gguf.analyze(args.model)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[error] модель недоступна: {exc}", file=sys.stderr)
+            return 2
         info["kv_table"] = planner.kv_cache_table(info)
         _dump(info)
         return 0
@@ -667,8 +671,13 @@ def main(argv: list[str] | None = None) -> int:
             _dump(query_analyzer.analyze(args.prompt))
         elif mode == "route":
             analysis = query_analyzer.analyze(args.prompt)
-            r = router.ModelRouter().route(args.prompt, engine=args.engine,
-                                           analysis=analysis)
+            try:
+                r = router.ModelRouter().route(args.prompt, engine=args.engine,
+                                               analysis=analysis)
+            except (RuntimeError, FileNotFoundError) as exc:
+                print(f"[error] маршрутизация невозможна: {exc}",
+                      file=sys.stderr)
+                return 2
             _dump({"selected": r["selected"]["model"],
                    "score": r["selected"]["score"],
                    "analysis": analysis,

@@ -33,7 +33,7 @@
 | 26 | экономия смешивает флаги | documented | README: -lm none + ctx 2048 раздельно |
 | 27 | выигрыш по скорости нестабилен | documented | README: диапазон −32% … +38% |
 | 28 | поправка 0.85 по одной модели | documented | README: эвристика, не константа |
-| 29 | нет тестов | fixed | `tests/test_core.py`, 11 unittest-тестов |
+| 29 | нет тестов | fixed | `tests/test_core.py`, 35 unittest-тестов |
 | 30 | нет LICENSE | fixed | MIT, WoodFrame-Games |
 | 31 | нет описания пакета | fixed | `pyproject.toml` |
 | 32 | БД и локальные пути в git | fixed | `minerva.db` удалён из git, добавлен .gitignore |
@@ -179,10 +179,29 @@
 
 Проверки: `tools/verify_all.py` запускался **2 раза после первого изменения**, **2 раза после второго**, затем **5 раз финально перед публикацией** — 9/9 `VERIFY_OK` (35 тестов + сценарии запуска).
 
+## Аудит внешней сессией (mimo-v2.6-flash-free)
+
+Сессия `ses_ddb73910bfferZa54BoVA5euD1` нашла 10 пунктов; все подтверждены и исправлены:
+
+| Пункт | Статус | Исправление |
+|-------|--------|-------------|
+| 1 русские арифметические промпты | fixed | `сколько будет` в `_ARITH`, вычитание эха операндов |
+| 2 «2,000» как 2.0 | fixed | `_parse_number` различает десятичную запятую и разряды |
+| 3 «3x3=9» для word-арифметики | fixed | словесные операторы нормализуются, операнды вычитаются |
+| 4 идентичные fallback-конфиги | fixed | `_recommend(force_cheaper=True)` удешевляет текущий конфиг накопительно |
+| 5 traceback при отсутствии модели | fixed | `analyze` и `v7 route` печатают понятную ошибку |
+| 6 версия 0.1.0 vs 7.0.0 | fixed | `__version__ = "7.0.0"` |
+| 7 «перевод долларов» | fixed | валютные слова в exclusion |
+| 8 русский coding | fixed | шаблоны код/скрипт/ошибка/компиляция |
+| 9 «11 tests» в отчёте | fixed | исправлено на фактическое число |
+| 10 CI не проверял tools/ | fixed | `compileall -q minerva tests tools` |
+
+Тесты после исправлений: **40 tests, OK**.
+
 ## Проверка
 
 ```bash
-python3 -m unittest discover -s tests -v   # 11 tests, OK
+python3 -m unittest discover -s tests -v   # 35+ tests, OK
 ~/minerva/bin/minerva analyze ~/models/SmolLM2-135M-Instruct-Q4_K_M.gguf
 ~/minerva/bin/minerva v7 analyze -p "Summarize this"
 ~/minerva/bin/minerva v7 run --mode routed -p "What is 12+7? Answer with just the number."

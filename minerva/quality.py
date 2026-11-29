@@ -47,10 +47,8 @@ def _has_token(text: str, keyword: str) -> bool:
         # not 19" and "4,5" contain several and must not be accepted.
         if len(found) != 1:
             return False
-        try:
-            return abs(float(found[0].replace(",", ".")) - want) < 1e-9
-        except ValueError:
-            return False
+        parsed = _parse_number(found[0])
+        return parsed is not None and abs(parsed - want) < 1e-9
 
     cyrillic = any("\u0400" <= c <= "\u04ff" for c in token)
     if cyrillic:
@@ -77,8 +75,28 @@ def score_answer(answer: str) -> tuple[float, list[bool]]:
 
 
 _ARITH = re.compile(
-    r"what is\s+([0-9+\-*/().\s]+?)(?:\?|\banswer\b|$)", re.IGNORECASE
+    r"(?:what is|what's|сколько будет)\s+(.+?)"
+    r"(?:\?|\banswer\b|\bответ\b|$)", re.IGNORECASE
 )
+_WORD_OPS = (
+    (re.compile(r"\btimes\b|\bумножить\b", re.I), "*"),
+    (re.compile(r"\bplus\b|\bплюс\b", re.I), "+"),
+    (re.compile(r"\bminus\b|\bминус\b", re.I), "-"),
+    (re.compile(r"\bdivided by\b|\bразделить на\b", re.I), "/"),
+    (re.compile(r"\bx\b", re.I), "*"),
+)
+
+
+def _parse_number(token: str) -> float | None:
+    """Handle decimal comma and thousands separator ('2,000' = 2000)."""
+    t = token.strip().replace(" ", "")
+    if "," in t:
+        left, _, right = t.partition(",")
+        t = f"{left}.{right}" if 0 < len(right) <= 2 else left + right
+    try:
+        return float(t)
+    except ValueError:
+        return None
 import ast as _ast
 
 
@@ -122,11 +140,18 @@ def score_pair(prompt: str, answer: str) -> float | None:
     text = (answer or "").lower()
     m = _ARITH.search(prompt or "")
     if m:
-        value = _safe_expr(m.group(1))
+        expression_raw = m.group(1).strip()
+        normalized = expression_raw
+        for pattern, symbol in _WORD_OPS:
+            normalized = pattern.sub(symbol, normalized)
+        expression = re.sub(r"\s+", "", normalized)
+        value = _safe_expr(normalized)
         if value is not None:
-            # Drop the echoed question expression: "2+2=4" and
-            # "The answer to 2+2 is 4." must read as a single answer.
-            expression = re.sub(r"\s+", "", m.group(1))
+            if value.is_integer():
+                # Strip operands echoed in the answer ("2+2=4", "3x3=9").
+                for operand in set(re.findall(r"\d+", expression)):
+                    text = re.sub(r"(?<!\d)" + re.escape(operand) + r"(?!\d)",
+                                  " ", text)
             if not value.is_integer():
                 # Accept only a plain fraction answer, optionally preceded by
                 # a short "answer is" phrase. Reject negation, questions, a
@@ -151,14 +176,12 @@ def score_pair(prompt: str, answer: str) -> float | None:
                 compact = re.sub(r"\s+", "", stripped).strip("=.?!")
                 return float((not value.is_integer()) and compact == expression)
             if value.is_integer():
-                return float(len(found) == 1
-                             and abs(float(found[0].replace(",", "."))
-                                     - value) < 1e-9)
+                parsed = _parse_number(found[0]) if len(found) == 1 else None
+                return float(parsed is not None and abs(parsed - value) < 1e-9)
             if expression in stripped:
                 return 1.0
-            return float(len(found) == 1
-                         and abs(float(found[0].replace(",", "."))
-                                 - value) < 1e-6)
+            parsed = _parse_number(found[0]) if len(found) == 1 else None
+            return float(parsed is not None and abs(parsed - value) < 1e-6)
     for case_prompt, keywords in list(CASES) + dataset(300):
         if case_prompt == prompt:
             return float(any(_has_token(text, k) for k in keywords))
