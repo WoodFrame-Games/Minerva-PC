@@ -343,6 +343,63 @@ survives where `-lm none` gets rejected.
 
 Cross-platform tests: `python -m unittest discover -s tests`.
 
+## PC auto-tuning under a hard memory bound (`minerva pc`)
+
+The host decides, not a hardcoded number. Given a GGUF and a budget
+flag:
+
+```powershell
+python -m minerva.cli pc tune  M.gguf --budget-mb 1200           # RSS budget
+python -m minerva.cli pc tune  M.gguf --budget-mb 800 --target commit
+python -m minerva.cli pc scan  M.gguf                             # measured RAM curve
+python -m minerva.cli pc run   M.gguf --budget-mb 1100 -p "..."
+```
+
+1. probe the machine (cores, available RAM via sysinfo)
+2. build a quality-first ladder - ctx 2048/1024/512, f16 KV then q8_0,
+   `-lm none` then mmap - cheapest first
+3. run every rung LIVE with a **job-object memory cap**
+   (`ProcessMemoryLimit`; `RLIMIT_AS` on POSIX) applied to the child only
+4. accept the first rung that answers correctly **and** whose measured
+   peak fits the budget; every rejection shrinks the next attempt
+
+Two budgets exist and they disagree - pick with `--target`:
+
+| target | bound | winner at the floor | measured floor |
+|--------|-------|---------------------|----------------|
+| `rss` (default) | resident RAM | `-lm none` | **1015 MB** (ctx 256, f16 KV) |
+| `commit` | commit charge (job cap / RLIMIT_AS analog / pagefile) | `mmap` | **730 MB** (ctx 256, q8_0, mmap) |
+
+Measured on this machine (Qwen2.5-1.5B-Instruct-Q4_K_M, 940 MB,
+8 threads, `pc scan`, n=32, all answers correct):
+
+| ctx | KV | load | peak RSS | commit | t/s |
+|----:|---|------|---------:|-------:|----:|
+| 2048 | f16 | -lm none | 1064.1 | 1124.6 | 26.5 |
+| 1024 | f16 | -lm none | 1036.2 | 1096.8 | 27.5 |
+| 512 | f16 | -lm none | 1022.2 | 1082.7 | 27.8 |
+| 256 | f16 | -lm none | **1014.9** | 1067.1 | 28.3 |
+| 2048 | q8_0 | -lm none | 1041.1 | 1101.3 | 25.7 |
+| 1024 | q8_0 | -lm none | 1026.2 | 1085.9 | 26.7 |
+| 512 | q8_0 | -lm none | 1018.8 | 1078.5 | 25.2 |
+| 2048 | f16 | mmap | 1661.3 | **787.9** | 25.8 |
+| 1024 | f16 | mmap | 1632.3 | 758.9 | 27.1 |
+| 512 | q8_0 | mmap | 1615.1 | 741.2 | 26.7 |
+| 256 | q8_0 | mmap | 1610.7 | **728.7** | 27.9 |
+
+Live shrink behavior under a cap (same model):
+* `--budget-mb 1200` (rss): first rung accepted, 1064 MB, answer 4,
+  27.4 t/s.
+* `--budget-mb 1080` (rss): six rungs killed by the job object, the
+  ladder walked down and accepted ctx 512 + q8_0 at 1018 MB - q8_0 KV
+  engaged only under pressure, exactly the quality-first intent.
+* `--budget-mb 800 --target commit`: every `-lm none` rung died at load;
+  mmap ctx 1024 accepted at 759 MB commit (RSS 1633 MB - the honest
+  price of a commit-only budget).
+* `--budget-mb 1000` (rss): nothing fits. Weights are 940 MB; the floor
+  for this quant is ~1.0 GB and MINERVA says so instead of lying.
+  Advice printed: smaller quantization (Q2_K/Q3_K_M).
+
 ## MINERVA 7.0 — inference intelligence
 
 Deterministic query analysis, model routing from measured results,

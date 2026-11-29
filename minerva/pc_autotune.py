@@ -1,0 +1,257 @@
+"""PC auto-tuning: minimal-RAM config selection under a hard memory bound.
+
+The host decides, not a hardcoded number. Given a GGUF and a budget:
+
+  1. probe the machine (sysinfo: available RAM, cores)
+  2. build a quality-first ladder of llama-cli configs, cheapest first
+     (context 2048 -> 1024 -> 512, f16 KV -> q8_0, `-lm none` -> mmap)
+  3. run each candidate LIVE with a job-object memory cap
+     (Windows ProcessMemoryLimit; RLIMIT_AS on POSIX) applied to the child
+  4. accept the first config that answers correctly AND whose measured
+     peak RSS fits the budget; every rejection shrinks the next attempt
+
+If even the floor does not fit, MINERVA says so - context cannot fix that,
+only a smaller quantization can.
+
+CLI: `minerva pc tune --model M --budget-mb N`
+     `minerva pc scan --model M`            (measured RAM curve)
+     `minerva pc run  --model M --budget-mb N -p "..."`
+"""
+from __future__ import annotations
+
+import sys
+from datetime import datetime, timezone
+
+from . import gguf, planner, probe as device, quality, runner, store, sysinfo
+
+
+class Candidate:
+    """One rung of the ladder. Predicted RAM decides the order."""
+
+    def __init__(self, ctx: int, kv: str, *, mmap: bool, batch: int,
+                 ubatch: int, threads: int, why: str):
+        self.ctx = ctx
+        self.kv = kv
+        self.mmap = mmap
+        self.batch = batch
+        self.ubatch = ubatch
+        self.threads = threads
+        self.why = why
+
+    def predicted_rss(self, info: dict) -> float:
+        return planner.estimate_rss_mb(
+            info, self.ctx, self.kv, planner.COMPUTE_OVERHEAD_MB)
+
+    def config(self, info: dict) -> dict:
+        return {
+            "engine": "MINERVA",
+            "model": info["path"],
+            "quant": info["quant"],
+            "kv_dtype": self.kv,
+            "ctx": self.ctx,
+            "threads": self.threads,
+            "threads_batch": self.threads,
+            "batch": self.batch,
+            "ubatch": self.ubatch,
+            "flash_attn": True,
+            "mmap": self.mmap,
+            "safety": planner.DEFAULT_SAFETY,
+            "reserve_mb": planner.DEFAULT_RESERVE_MB,
+            "overhead_mb": planner.COMPUTE_OVERHEAD_MB,
+            "estimated_rss_mb": planner.estimate_rss_mb(
+                info, self.ctx, self.kv, planner.COMPUTE_OVERHEAD_MB),
+        }
+
+    def label(self) -> str:
+        return (f"ctx={self.ctx:>5} kv={self.kv:>4} "
+                f"b={self.batch:>3}/{self.ubatch:>3} t={self.threads:>2} "
+                f"lm={'mmap' if self.mmap else 'none'} ({self.why})")
+
+
+def build_ladder(info: dict, cores: int, *, threads: int | None = None,
+                 max_ctx: int = 2048) -> list[Candidate]:
+    """Quality-first ladder: big/accurate first, floor last.
+
+    Order matters twice - it is both the search order (first success wins)
+    and the shrink path when the cap kills a run.
+    """
+    t = threads or max(2, min(cores - 2, 8))
+    ladder: list[Candidate] = []
+    for ctx in (max_ctx, max_ctx // 2, max(128, max_ctx // 4)):
+        for kv in ("f16", "q8_0"):
+            ladder.append(Candidate(
+                ctx, kv, mmap=False, batch=min(512, ctx),
+                ubatch=min(128, max(32, ctx // 4)), threads=t,
+                why="-lm none, RSS-minimal"))
+    # Commit-friendly branch: job caps hit commit, and mmap keeps the
+    # weights file-backed (commit < RSS-surrogate of -lm none).
+    ladder.append(Candidate(max_ctx // 2, "f16", mmap=True,
+                            batch=min(512, max_ctx // 2), ubatch=128,
+                            threads=t, why="mmap, low commit"))
+    ladder.append(Candidate(max(128, max_ctx // 4), "q8_0", mmap=True,
+                            batch=256, ubatch=64, threads=t,
+                            why="floor: mmap + q8_0 KV"))
+    return ladder
+
+
+def run_bounded(cand: Candidate, info: dict, *, bin_path: str,
+                prompt: str, n_predict: int, cap_mb: int | None,
+                timeout: int = 300) -> dict:
+    """One live attempt under the hard cap. Never raises."""
+    cfg = cand.config(info)
+    try:
+        return runner.run(cfg, prompt, bin_path=bin_path,
+                          n_predict=n_predict, timeout=timeout,
+                          rlimit_as_mb=cap_mb or None,
+                          label=cand.label())
+    except Exception as exc:  # defensive: engine hates a config
+        return {"ok": False, "error": str(exc), "peak_rss_mb": 0.0,
+                "answer": "", "label": cand.label()}
+
+
+def optimize(model: str, *, bin_path: str, prompt: str,
+             budget_mb: int | None = None, reserve_mb: int = 256,
+             n_predict: int = 48, threads: int | None = None,
+             max_ctx: int = 2048, target: str = "rss",
+             verbose: bool = True) -> dict:
+    """Select the cheapest config that answers within the budget.
+
+    target "rss"    -> budget bound on resident set (default; what RAM
+                      the process actually occupies)
+    target "commit" -> budget bound on commit charge (what RLIMIT_AS /
+                      job-object ProcessMemoryLimit / pagefile charge);
+                      mmap wins there, `-lm none` loses its edge
+    """
+    if target not in ("rss", "commit"):
+        raise ValueError(target)
+    info = gguf.analyze(model)
+    probed = device.probe()
+    cores = probed["cpu"]["cores"]
+    avail = probed["memory"]["available_mb"]
+    cap = budget_mb or max(0, int((avail - reserve_mb)
+                                  * planner.DEFAULT_SAFETY))
+    ladder = build_ladder(info, cores, threads=threads, max_ctx=max_ctx)
+
+    def _peak(r: dict) -> float:
+        if target == "commit":
+            return r.get("peak_vsize_mb") or 0.0
+        return r.get("peak_rss_mb") or 0.0
+
+    if verbose:
+        print(f"[pc] host: cores={cores} avail={avail:.0f}MB "
+              f"weights={info['size_mb']:.0f}MB -> cap={cap}MB "
+              f"target={target}", file=sys.stderr)
+
+    attempts: list[dict] = []
+    floor_predicted = None
+    for cand in ladder:
+        pred = cand.predicted_rss(info)
+        if floor_predicted is None:
+            floor_predicted = pred
+        if verbose:
+            print(f"[pc] try {cand.label()} pred~{pred:.0f}MB "
+                  f"cap={cap}MB", file=sys.stderr)
+        r = run_bounded(cand, info, bin_path=bin_path, prompt=prompt,
+                        n_predict=n_predict, cap_mb=cap)
+        score = quality.score_pair(prompt, r.get("answer", ""))
+        peak = _peak(r)
+        fits = r.get("ok") and peak <= cap
+        rec = {
+            "label": cand.label(), "predicted_mb": round(pred, 1),
+            "ok": bool(r.get("ok")), "fits": bool(fits),
+            "returncode": r.get("returncode"),
+            "peak_rss_mb": r.get("peak_rss_mb"),
+            "peak_hwm_mb": r.get("peak_hwm_mb"),
+            "peak_vsize_mb": r.get("peak_vsize_mb"),
+            "target": target, "target_peak_mb": round(peak, 1),
+            "cap_error": r.get("cap_error"),
+            "gen_tps": r.get("gen_tps"),
+            "elapsed_s": r.get("elapsed_s"),
+            "quality": score,
+            "answer": r.get("answer", ""),
+            "ctx": cand.ctx, "kv": cand.kv, "mmap": cand.mmap,
+            "batch": cand.batch, "ubatch": cand.ubatch,
+            "threads": cand.threads,
+        }
+        attempts.append(rec)
+        # Accept the first rung that answers AND respects the budget.
+        if fits and score in (1, None):
+            rec["accepted"] = True
+            if verbose:
+                print(f"[pc] ACCEPT {cand.label()} "
+                      f"target({target})={peak:.0f}MB "
+                      f"gen={r.get('gen_tps')}t/s", file=sys.stderr)
+            break
+        if verbose:
+            if not r.get("ok"):
+                why = ("killed by the memory bound (job object)"
+                       if cap else "engine refused the config")
+            elif not fits:
+                why = (f"over budget: peak {r.get('peak_rss_mb'):.0f} "
+                       f"> cap {cap}MB")
+            else:
+                why = f"quality failed ({score})"
+            print(f"[pc] reject: {why} "
+                  f"(rss={r.get('peak_rss_mb')} quality={score})",
+                  file=sys.stderr)
+
+    result = {
+        "model": model, "bin": bin_path, "prompt": prompt,
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "host": {"cores": cores, "available_mb": avail},
+        "cap_mb": cap, "budget_source": "flag" if budget_mb else "probe",
+        "target": target,
+        "attempts": attempts,
+        "accepted": next((a for a in attempts if a.get("accepted")), None),
+        "floor_predicted_mb": round(floor_predicted or 0, 1),
+        "fits": any(a.get("accepted") for a in attempts),
+    }
+    if result["accepted"] is None:
+        result["advice"] = (
+            "Ни один конфиг не поместился. Контекст больше не помогает - "
+            "нужен квант поменьше (Q2_K/Q3_K_M) или освободите RAM.")
+    try:
+        store.save_runtime_profile(
+            "windows-pc", model, "llama-cli",
+            {"cap_mb": cap, "cores": cores, "host_avail_mb": avail},
+            {"attempts": attempts, "accepted": result["accepted"]},
+        )
+    except Exception:
+        pass  # store schema drift must never break the run
+    return result
+
+
+def scan(model: str, *, bin_path: str, prompt: str, n_predict: int = 32,
+         ctx_list: tuple[int, ...] = (2048, 1024, 512, 256),
+         threads: int | None = None) -> list[dict]:
+    """Measured RAM curve across ctx x KV x load-mode. No caps applied."""
+    info = gguf.analyze(model)
+    probed = device.probe()
+    cores = probed["cpu"]["cores"]
+    t = threads or max(2, min(cores - 2, 8))
+    rows: list[dict] = []
+    for ctx in ctx_list:
+        for kv in ("f16", "q8_0"):
+            for mmap in (False, True):
+                cand = Candidate(ctx, kv, mmap=mmap, batch=min(512, ctx),
+                                 ubatch=min(128, max(32, ctx // 4)),
+                                 threads=t, why="scan")
+                r = run_bounded(cand, info, bin_path=bin_path, prompt=prompt,
+                                n_predict=n_predict, cap_mb=None)
+                rows.append({
+                    "ctx": ctx, "kv": kv, "mmap": mmap,
+                    "peak_rss_mb": r.get("peak_rss_mb"),
+                    "peak_hwm_mb": r.get("peak_hwm_mb"),
+                    "peak_vsize_mb": r.get("peak_vsize_mb"),
+                    "gen_tps": r.get("gen_tps"),
+                    "ok": bool(r.get("ok")),
+                    "quality": quality.score_pair(prompt, r.get("answer", "")),
+                    "answer": r.get("answer", "")[:120],
+                })
+                print(f"[scan] ctx={ctx:>5} kv={kv:>4} "
+                      f"lm={'mmap' if mmap else 'none'} "
+                      f"rss={r.get('peak_rss_mb'):>7} "
+                      f"commit={r.get('peak_vsize_mb'):>7} "
+                      f"t/s={r.get('gen_tps')} q={r.get('answer', '')[:40]!r}",
+                      file=sys.stderr)
+    return rows

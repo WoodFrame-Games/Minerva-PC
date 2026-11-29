@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import (__version__, config, experiments, gguf, planner,
+from . import (__version__, config, experiments, gguf, pc_autotune, planner,
                probe as device, runner, store)
 
 DEFAULT_MODEL = str(config.MODELS_DIR / "qwen2.5-1.5b-instruct-Q4_K_M.gguf")
@@ -98,6 +98,21 @@ def build_parser() -> argparse.ArgumentParser:
     ctx.add_argument("--role", choices=["user", "assistant"], default="user")
 
     sub.add_parser("share", help="create a sanitized measurements report")
+
+    pc = sub.add_parser("pc", help="PC auto-tuning under a hard memory bound")
+    pc.add_argument("mode", choices=["tune", "scan", "run"])
+    pc.add_argument("model", nargs="?", default=DEFAULT_MODEL)
+    pc.add_argument("-p", "--prompt",
+                    default="What is 2+2? Answer with just the number.")
+    pc.add_argument("--budget-mb", type=int, default=None,
+                    help="hard cap (job object); default = probe-derived")
+    pc.add_argument("--threads", type=int, default=None)
+    pc.add_argument("--ctx", type=int, default=2048,
+                    help="top-of-ladder context")
+    pc.add_argument("--n", type=int, default=48)
+    pc.add_argument("--bin", default=None)
+    pc.add_argument("--target", choices=["rss", "commit"], default="rss",
+                    help="budget metric: resident RAM or commit charge")
 
     v = sub.add_parser("validate", help="MINERVA 2.0 validation suite")
     v.add_argument("mode", choices=["samectx", "models", "quality",
@@ -255,6 +270,36 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[error] {result.get('error') or 'engine failed'}",
                   file=sys.stderr)
         return 0 if result.get("ok") else 1
+
+    if cmd == "pc":
+        try:
+            info = gguf.analyze(args.model)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[error] модель недоступна: {exc}", file=sys.stderr)
+            return 2
+        bin_path = args.bin or device.llama_bin("llama-cli")
+        if args.mode == "scan":
+            rows = pc_autotune.scan(info["path"], bin_path=bin_path,
+                                    prompt=args.prompt, n_predict=args.n,
+                                    threads=args.threads)
+            _dump({"model": info["path"], "rows": rows})
+            return 0
+        result = pc_autotune.optimize(
+            info["path"], bin_path=bin_path, prompt=args.prompt,
+            budget_mb=args.budget_mb, threads=args.threads,
+            max_ctx=args.ctx, n_predict=args.n, target=args.target,
+        )
+        if result["accepted"]:
+            a = result["accepted"]
+            print(f"[pc] budget {result['cap_mb']}MB ({a['target']}) -> "
+                  f"{a['label']} peak={a['peak_rss_mb']}MB "
+                  f"commit={a['peak_vsize_mb']}MB t/s={a['gen_tps']} "
+                  f"quality={a['quality']}")
+            print(a["answer"])
+            return 0
+        print(f"[pc] не поместилось даже на полу ({result['floor_predicted_mb']}"
+              f"MB predicted). {result.get('advice', '')}", file=sys.stderr)
+        return 1
 
     if cmd == "bench":
         mode = args.mode
