@@ -448,6 +448,33 @@ VRAM via nvidia-smi over the server lifetime):
   dies like every other rung, and the ladder falls back to CPU mmap
   floor logic - bounds stay honest across CPUs.
 
+## Big MoE on a small box: GigaChat4-37B-A4B Q4_K_M vs Ollama
+
+The 22.2 GB MoE from `ollama`'s era (found in `C:\Work\gguf`) is a
+concrete engine comparison on this 8 GB VRAM / 32 GB RAM machine
+(`tools/gigachat_compare.py`, prompts with `num_predict=64`):
+
+| engine | loads? | RSS | VRAM | gen t/s |
+|--------|--------|----:|-----:|--------:|
+| MINERVA (llama.cpp b12430, Vulkan, `-ngl auto`) | **yes** | 18.8 GB peak (22 GB file mmap'd, RAMOversubscribed; pagefile-backed) | 7.8 GB abs | **16.5** warm |
+| Ollama 0.40.19 | **no** | - | - | - |
+
+Ollama side, verbatim: `ollama create` from the local GGUF succeeds,
+the first generate fails with HTTP 500 -
+`llama-server process has terminated: exit status 1: error loading
+model: unknown model architecture: 'gigachat4'`. Its bundled llama.cpp
+predates gigachat4 support, and the registry has no gigachat model.
+MINERVA is only able to run it because the engine build is tracked to
+the current tree - the portability point of this menu.
+
+Engine-vs-engine on a model BOTH run (Qwen2.5-1.5B, same box, same
+prompts): MINERVA GPU 863-923 MB RSS / ~2.5 GB VRAM / 150-250 t/s;
+Ollama 654 MB process RSS / ~1.5 GB VRAM / 36.4 t/s. Ollama keeps its
+weights GPU-resident with a smaller process footprint, MINERVA is
+4-7x faster per token - the llama.cpp flag surface (`-lm none`,
+controlled offload, tuned batches) is not reachable through Ollama's
+fixed defaults.
+
 ## MINERVA 7.0 — inference intelligence
 
 Deterministic query analysis, model routing from measured results,
