@@ -72,7 +72,7 @@ def same_context(model: str = DEFAULT_MODEL, ctx: int = 2048,
             "vpeak_mb": _med([r["peak_vsize_mb"] for r in rows]),
             "gen_tps": _med([r["gen_tps"] for r in rows
                              if r.get("gen_tps") is not None]),
-            "quality": _med([r["quality"] for r in rows]),
+            "quality": quality.median_known(r["quality"] for r in rows),
             "kv_dtype": cfg["kv_dtype"],
             "mmap": cfg.get("mmap", True),
             "fa": cfg.get("flash_attn", False),
@@ -83,10 +83,12 @@ def same_context(model: str = DEFAULT_MODEL, ctx: int = 2048,
               f"hwm={metrics['hwm_mb']} peak={metrics['vpeak_mb']} "
               f"t/s={metrics['gen_tps']} q={metrics['quality']}")
     b, m = result["baseline"], result["MINERVA"]
+    delta = ("n/a" if m["quality"] is None or b["quality"] is None
+             else f"{m['quality'] - b['quality']:+.3f}")
     print(f"[samectx] RSS delta={m['rss_mb']-b['rss_mb']:+.1f} MB "
           f"(reduction {(1-m['rss_mb']/b['rss_mb'])*100:.1f}%) "
           f"speed={(m['gen_tps']/b['gen_tps']-1)*100:+.1f}% "
-          f"quality={m['quality']-b['quality']:+.3f}")
+          f"quality={delta}")
     return result
 
 
@@ -128,7 +130,7 @@ def models_sweep(models: list[str] | None = None, *, ctx: int = 1024,
                 "ttft_s": _med([v["ttft"] for v in values]),
                 "prefill_ms": _med([v["prefill"] for v in values]),
                 "decode_ms": _med([v["decode"] for v in values]),
-                "quality": _med([v["q"] for v in values]),
+                "quality": quality.median_known(v["q"] for v in values),
             }
             result[f"{name}/{engine}"] = metrics
             _save("models", f"{engine}/{info['quant']}", model, cfg, metrics)
@@ -160,11 +162,13 @@ def quality_sweep(model: str | None = None, n: int = 200, repeats: int = 5,
                 stream=True, cold=cold,
                 label=f"v2/quality/{engine}/{'cold' if cold else 'warm'}")
             scores = [quality.score_pair(r["prompt"], r["content"]) for r in rows]
+            known = [x for x in scores if x is not None]
             metrics = {
                 "engine": engine, "cold": cold, "tests": len(rows),
                 "unique_prompts": len({r["prompt"] for r in rows}),
                 "repeats": 2 if cold else repeats,
-                "quality": round(sum(scores) / len(scores), 4),
+                "quality": round(sum(known) / len(known), 4) if known else None,
+                "quality_known": len(known),
                 "ttft_s": _med([r["ttft_s"] or 0 for r in rows]),
                 "prefill_ms": _med([r["prompt_ms"] or 0 for r in rows]),
                 "decode_ms": _med([r["predicted_ms"] or 0 for r in rows]),
@@ -400,7 +404,7 @@ def select_mode(model: str = DEFAULT_MODEL, *, reserve_mb: int = 256,
         cfg.update({"kv_dtype": kv, "flash_attn": fa, "mmap": mmap})
         predicted = predict_peak(info, cfg, coef)
         tps = _med([g["gen_tps"] for g in group])
-        q = _med([g["quality"] for g in group if g["quality"] is not None])
+        q = quality.median_known(g["quality"] for g in group)
         ranked.append({
             "kv": kv, "fa": fa, "mmap": mmap, "threads": threads,
             "ctx": ctx, "predicted_rss_mb": round(predicted, 1),
@@ -408,7 +412,7 @@ def select_mode(model: str = DEFAULT_MODEL, *, reserve_mb: int = 256,
             "gen_tps": tps, "quality": q,
             "fits": predicted <= budget,
         })
-    ranked.sort(key=lambda r: (r["fits"], r["gen_tps"], r["quality"]),
+    ranked.sort(key=lambda r: (r["fits"], r["gen_tps"], r["quality"] or 0.0),
                 reverse=True)
     # Prefer the lowest predicted RAM among configs within 10% of best speed.
     viable = [r for r in ranked if r["fits"]]

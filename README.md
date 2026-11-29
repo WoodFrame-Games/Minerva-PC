@@ -32,6 +32,14 @@ No cgroups, no root, no CUDA/NVIDIA assumptions.
 | `minerva/experiments.py` | Stage 4: engine comparison, quantization, auto-tune, memory-pressure test |
 | `minerva/cli.py` | CLI |
 
+## Quality probe
+
+A rough smoke test, not a benchmark. Arithmetic answers are scored only when
+they are a bare number or fraction (optionally with a short intro such as
+"The answer is" or the echoed expression). Anything else is reported as
+unknown (`None`), which does not trigger a retry or reject a config.
+Thousands and decimals: "2,000" is 2000, "0,001" is 0.001.
+
 ## Simple product commands
 
 ```bash

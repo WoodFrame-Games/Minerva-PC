@@ -66,8 +66,8 @@ def main() -> int:
         if quality.score_pair(prompt, answer) != 1.0:
             failures.append(f"fraction should pass: {answer}")
     for answer in FRACTION_BAD:
-        if quality.score_pair(prompt, answer) != 0.0:
-            failures.append(f"fraction should fail: {answer}")
+        if quality.score_pair(prompt, answer) == 1.0:
+            failures.append(f"fraction must not pass: {answer}")
 
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "ctx.json"

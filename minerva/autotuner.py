@@ -79,11 +79,13 @@ class RuntimeAutotuner:
             rss = statistics.median(
                 [r["actual_mb"] or r["peak_rss_mb"] for r in rows
                  if r.get("actual_mb") or r.get("peak_rss_mb")])
-            q = statistics.median(
-                [r["quality"] for r in rows if r.get("quality") is not None])
+            known = [r["quality"] for r in rows
+                     if r.get("quality") is not None]
+            q = statistics.median(known) if known else None
             result = {
                 **cand, "full_config": cfg,
-                "ok": q >= 0.6, "tps": round(tps, 2),
+                # Unknown quality must not reject a config.
+                "ok": q is None or q >= 0.6, "tps": round(tps, 2),
                 "rss_mb": round(rss, 1), "quality": q,
                 "predicted_mb": assessment["prediction"]["conservative_mb"],
                 "ctx": ctx,

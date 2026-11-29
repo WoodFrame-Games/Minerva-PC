@@ -56,7 +56,7 @@ class QualityTests(unittest.TestCase):
 
     def test_conflicting_answer_rejected(self):
         p = "What is 12+7? Answer with just the number."
-        self.assertEqual(quality.score_pair(p, "12+7 is 20, not 19"), 0.0)
+        self.assertIsNone(quality.score_pair(p, "12+7 is 20, not 19"))
         self.assertEqual(quality.score_pair(p, "4,5"), 0.0)
 
     def test_fraction_precision(self):
@@ -73,7 +73,7 @@ class QualityTests(unittest.TestCase):
     def test_repeated_question_is_not_an_answer(self):
         p = "What is 2+2? Answer with just the number."
         for answer in ("2+2", "2+2 = ?", "I don't know what 2+2 is."):
-            self.assertEqual(quality.score_pair(p, answer), 0.0, answer)
+            self.assertIsNone(quality.score_pair(p, answer), answer)
 
     def test_russian_arithmetic(self):
         p = "Сколько будет 2+2? Ответь числом."
@@ -98,11 +98,37 @@ class QualityTests(unittest.TestCase):
     def test_fraction_echo_is_not_an_answer(self):
         p = "What is 1/3? Answer with just the number."
         for answer in ("1/3 = ?", "I don't know what 1/3 is.",
-                       "-1/3", "It is not 1/3", "Definitely not 1/3.",
-                       "I cannot compute 1/3.", "What is 1/3",
-                       "1/3 is 0.5"):
-            self.assertEqual(quality.score_pair(p, answer), 0.0, answer)
+                       "-1/3", "- 1/3", "It is not 1/3", "It isn't 1/3",
+                       "Never 1/3", "Definitely not 1/3.",
+                       "I cannot compute 1/3.",
+                       "I don't know the value of 1/3",
+                       "What is 1/3", "1/3 is 0.5"):
+            self.assertNotEqual(quality.score_pair(p, answer), 1.0, answer)
         self.assertEqual(quality.score_pair(p, "1/3"), 1.0)
+
+    def test_result_equal_to_an_operand(self):
+        for expr, result in (("4/2", "2"), ("4-2", "2"), ("6-3", "3"),
+                             ("2*1", "2"), ("3*1", "3"), ("0+5", "5"),
+                             ("5*5-20", "5"), ("8/4", "2")):
+            p = f"What is {expr}? Answer with just the number."
+            for answer in (result, f"{expr}={result}"):
+                self.assertEqual(quality.score_pair(p, answer), 1.0,
+                                 f"{expr}: {answer}")
+
+    def test_free_text_is_unknown(self):
+        p = "What is 2+2? Answer with just the number."
+        for answer in ("It is not 4", "4 or maybe 5", "2*2=4", "2+2", ""):
+            self.assertIsNone(quality.score_pair(p, answer), answer)
+
+    def test_decimal_and_thousands(self):
+        for expr, answer in (("0.001+0", "0,001"), ("1000+1000", "2,000"),
+                             ("1000+1000", "2 000"), ("1.5+1", "2,5")):
+            p = f"What is {expr}? Answer with just the number."
+            self.assertEqual(quality.score_pair(p, answer), 1.0, answer)
+
+    def test_median_known(self):
+        self.assertIsNone(quality.median_known([None, None]))
+        self.assertEqual(quality.median_known([None, 1.0, 0.0]), 0.5)
 
     def test_unknown_is_none(self):
         self.assertIsNone(quality.score_pair("random unknown question", "hi"))

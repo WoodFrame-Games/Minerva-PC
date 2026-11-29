@@ -71,7 +71,7 @@ def unfamiliar(models: list[str] | None = None, *, prompts: int = 4,
             "model_ctx": info["context_length"],
             "ctx": cfg.get("ctx"), "kv": cfg.get("kv_dtype"),
             "requests": len(rows), "ok": len(ok),
-            "quality": _med([r["metrics"]["quality"] for r in ok]),
+            "quality": quality.median_known(r["metrics"]["quality"] for r in ok),
             "rss_mb": _med([r["metrics"]["actual_mb"] for r in ok]),
             "tps": _med([r["metrics"]["tps"] for r in ok]),
             "restarts": ctrl.restarts, "errors": sum(
@@ -233,8 +233,8 @@ def compare_tuned(model: str | None = None, *, ctx: int = 2048,
                     / max(0.001, (r.get("predicted_ms") or 1) / 1000)
                     for r in rows]),
                 "load_s": _med([r["load_s"] or 0 for r in rows]),
-                "quality": _med([
-                    quality.score_pair(r["prompt"], r["content"]) for r in rows]),
+                "quality": quality.median_known(
+                    quality.score_pair(r["prompt"], r["content"]) for r in rows),
                 "predicted_mb": predictor.predict_peak(info, cfg)["conservative_mb"],
             }
             key = f"{label}/{'cold' if cold else 'warm'}"

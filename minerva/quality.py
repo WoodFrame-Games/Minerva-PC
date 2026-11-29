@@ -7,6 +7,7 @@ case-insensitively; a case passes if any keyword is present.
 from __future__ import annotations
 
 import re
+import statistics
 
 CASES: list[tuple[str, list[str]]] = [
     ("What is 2+2? Answer with just the number.", ["4"]),
@@ -88,15 +89,19 @@ _WORD_OPS = (
 
 
 def _parse_number(token: str) -> float | None:
-    """Handle decimal comma and thousands separator ('2,000' = 2000)."""
-    t = token.strip().replace(" ", "")
-    if "," in t:
-        left, _, right = t.partition(",")
-        t = f"{left}.{right}" if 0 < len(right) <= 2 else left + right
-    try:
-        return float(t)
-    except ValueError:
+    """Parse '4', '-4.5', '4,5', '0,001', '2,000' or '2 000'.
+
+    A comma/space before groups of exactly three digits is a thousands
+    separator unless the number starts with 0 ('0,001' is a decimal).
+    """
+    t = token.strip()
+    if re.fullmatch(r"-?[1-9]\d{0,2}(?:([, ])\d{3})(?:\1\d{3})*", t):
+        t = re.sub(r"[, ]", "", t)
+    elif re.fullmatch(r"-?\d+(?:[.,]\d+)?", t):
+        t = t.replace(",", ".")
+    else:
         return None
+    return float(t)
 import ast as _ast
 
 
@@ -131,6 +136,58 @@ def _safe_expr(expr: str) -> float | None:
     return walk(node)
 
 
+# Strict answer grammar for arithmetic prompts. Anything outside it is
+# "unknown" (None): no attempt to interpret free-form sentences.
+_INTRO = re.compile(
+    r"^(?:the answer is|answer is|answer:|it is|it's|result:|ответ:)\s*"
+)
+_ANSWER_TO = re.compile(r"^the answer to (.+?) is\s+(.+)$")
+_NUMBER = re.compile(
+    r"-?(?:[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,2}(?: \d{3})+|\d+(?:[.,]\d+)?)"
+)
+_FRACTION = re.compile(r"(-?\d+)\s*/\s*(\d+)")
+
+
+def _normalize_expr(expr: str) -> str:
+    for pattern, symbol in _WORD_OPS:
+        expr = pattern.sub(symbol, expr)
+    expr = re.sub(r"(?<=\d)\s*[x×х]\s*(?=\d)", "*", expr)
+    return expr
+
+
+def _same_expr(left: str, expression: str) -> bool:
+    return re.sub(r"\s+", "", _normalize_expr(left)) == expression
+
+
+def _strict_value(answer: str, expression: str,
+                  expected: float) -> float | None:
+    """Return the stated number, or None if the answer is not that simple."""
+    text = (answer or "").strip().lower()
+    text = text.replace("\u2019", "'").replace("\u2212", "-")
+    text = text.strip("*` \n").rstrip(".! ").strip("*` ")
+
+    echoed = _ANSWER_TO.match(text)
+    if echoed:
+        if not _same_expr(echoed.group(1), expression):
+            return None
+        text = echoed.group(2)
+    else:
+        text = _INTRO.sub("", text)
+        parts = re.split(r"\s*=\s*|\s+is\s+", text)
+        if len(parts) == 2 and _same_expr(parts[0], expression):
+            text = parts[1]
+    text = text.strip("*` ")
+
+    if _NUMBER.fullmatch(text):
+        return _parse_number(text)
+    fraction = _FRACTION.fullmatch(text)
+    # A fraction counts only when the result is not a whole number, so
+    # repeating "8/4" is not accepted as the answer to 8/4.
+    if fraction and not expected.is_integer() and int(fraction.group(2)):
+        return int(fraction.group(1)) / int(fraction.group(2))
+    return None
+
+
 def score_pair(prompt: str, answer: str) -> float | None:
     """Score ONE prompt against ITS OWN expected tokens.
 
@@ -140,52 +197,24 @@ def score_pair(prompt: str, answer: str) -> float | None:
     text = (answer or "").lower()
     m = _ARITH.search(prompt or "")
     if m:
-        expression_raw = m.group(1).strip()
-        normalized = expression_raw
-        for pattern, symbol in _WORD_OPS:
-            normalized = pattern.sub(symbol, normalized)
-        expression = re.sub(r"\s+", "", normalized)
+        normalized = _normalize_expr(m.group(1).strip())
         value = _safe_expr(normalized)
         if value is not None:
-            if value.is_integer():
-                # Strip operands echoed in the answer ("2+2=4", "3x3=9").
-                for operand in set(re.findall(r"\d+", expression)):
-                    text = re.sub(r"(?<!\d)" + re.escape(operand) + r"(?!\d)",
-                                  " ", text)
-            if not value.is_integer():
-                # Accept only a plain fraction answer, optionally preceded by
-                # a short "answer is" phrase. Reject negation, questions, a
-                # wrong sign and echoed problem statements.
-                tail = re.search(
-                    r"(?<![-\d/])" + re.escape(expression) + r"[.\s]*$", text
-                )
-                bad = re.search(
-                    r"\b(?:not|cannot|can't|не|нет|what is)\b", text
-                )
-                if tail and not bad and not re.search(r"\d", text[:tail.start()]):
-                    return 1.0
-            stripped = text.replace(expression, " ")
-            for sep in re.findall(r"[0-9+\-*/().\s]+", text):
-                compact = re.sub(r"\s+", "", sep)
-                if compact == expression:
-                    stripped = stripped.replace(sep, " ")
-            found = re.findall(r"-?\d+(?:[.,]\d+)?", stripped)
-            if not found:
-                # Only a bare exact fraction ("1/3", "1/3.") counts. An
-                # echoed question such as "1/3 = ?" must not.
-                compact = re.sub(r"\s+", "", stripped).strip("=.?!")
-                return float((not value.is_integer()) and compact == expression)
-            if value.is_integer():
-                parsed = _parse_number(found[0]) if len(found) == 1 else None
-                return float(parsed is not None and abs(parsed - value) < 1e-9)
-            if expression in stripped:
-                return 1.0
-            parsed = _parse_number(found[0]) if len(found) == 1 else None
-            return float(parsed is not None and abs(parsed - value) < 1e-6)
+            expression = re.sub(r"\s+", "", normalized)
+            stated = _strict_value(answer, expression, value)
+            if stated is None:
+                return None
+            return float(abs(stated - value) < 1e-6)
     for case_prompt, keywords in list(CASES) + dataset(300):
         if case_prompt == prompt:
             return float(any(_has_token(text, k) for k in keywords))
     return None
+
+
+def median_known(scores) -> float | None:
+    """Median of known scores; None when every score is unknown."""
+    known = [x for x in scores if x is not None]
+    return round(statistics.median(known), 3) if known else None
 
 
 def score_run(run: dict) -> float | None:

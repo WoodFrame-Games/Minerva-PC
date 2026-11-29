@@ -25,7 +25,7 @@ def _aggregate(rows: list[dict]) -> dict:
         "ok": len(ok),
         "rss_mb": round(statistics.median(r["peak_rss_mb"] for r in ok), 1),
         "gen_tps": round(statistics.median(tps), 2) if tps else None,
-        "quality": round(statistics.median(r["quality"] for r in ok), 3),
+        "quality": quality.median_known(r["quality"] for r in ok),
         "elapsed_s": round(statistics.median(r["elapsed_s"] for r in ok), 1),
     }
 
@@ -38,8 +38,9 @@ def _print_table(title: str, groups: dict[str, dict]) -> None:
             print(f"{name:<22} {'--':>9} {'--':>7} {'--':>8} {0:>6}")
             continue
         tps = agg["gen_tps"] if agg["gen_tps"] is not None else 0.0
+        q = "n/a" if agg["quality"] is None else agg["quality"]
         print(f"{name:<22} {agg['rss_mb']:>9} {tps:>7} "
-              f"{agg['quality']:>8} {agg['ok']:>6}")
+              f"{q:>8} {agg['ok']:>6}")
 
 
 def compare_engines(model: str, *, ctx: int = 2048, kv: str = "auto",
@@ -88,7 +89,10 @@ def compare_engines(model: str, *, ctx: int = 2048, kv: str = "auto",
         if b.get("gen_tps") and m.get("gen_tps"):
             print(f"Speed change:  {m['gen_tps'] - b['gen_tps']:+.2f} t/s "
                   f"({(m['gen_tps'] / b['gen_tps'] - 1) * 100:+.1f}%)")
-        print(f"Quality delta: {m['quality'] - b['quality']:+.3f}")
+        if m["quality"] is None or b["quality"] is None:
+            print("Quality delta: n/a (unknown answers)")
+        else:
+            print(f"Quality delta: {m['quality'] - b['quality']:+.3f}")
     return agg
 
 
