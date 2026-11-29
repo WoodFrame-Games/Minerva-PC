@@ -106,15 +106,14 @@ def run_magnitude(model, n, port=8231, device="vulkan", ctx=4096):
         ready = False
         t_start = time.monotonic()
         while time.monotonic() - t_start < 1800:
-            try:
-                urllib.request.urlopen(
-                    f"http://127.0.0.1:{port}/health", timeout=2).close()
+            if any("serving http" in line for line in log):
                 ready = True
                 break
-            except Exception:
-                if proc.poll() is not None:
-                    break
-                time.sleep(0.5)
+            if any("internal load failure" in line for line in log):
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.5)
         if not ready:
             try:
                 proc.terminate()
@@ -126,8 +125,10 @@ def run_magnitude(model, n, port=8231, device="vulkan", ctx=4096):
                     "wall_s": round(time.monotonic() - t_start, 1)}
         load_s = round(time.monotonic() - t_start, 1)
         result = {"load_s": load_s, "chats": []}
+        model_name = Path(model).stem
         for p in [PROMPT, "What is 2+2? Answer just the number."]:
             body = json.dumps({
+                "model": model_name,
                 "messages": [{"role": "user", "content": p}],
                 "max_tokens": n, "temperature": 0, "stream": False,
             }).encode()
@@ -141,7 +142,8 @@ def run_magnitude(model, n, port=8231, device="vulkan", ctx=4096):
             tps = (tms.get("predicted_n") or 0) / max(
                 0.001, (tms.get("predicted_ms") or 1) / 1000)
             print(f"[magnitude] n={tms.get('predicted_n')} tps={tps:.1f} "
-                  f"wall={wall:.1f}s", flush=True)
+                  f"wall={wall:.1f}s prompt_tps={tms.get('prompt_per_second')}",
+                  flush=True)
             result["chats"].append({"tps": round(tps, 1)})
     finally:
         try:

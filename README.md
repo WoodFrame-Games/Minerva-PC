@@ -556,16 +556,17 @@ Qwen3.5-4B-Instruct-Q4_K_M (the model all three engines load):
 |--------|---------:|-------:|--------:|
 | stock llama-cli (ctx 2048, mmap, f16 KV) | 4413 MB | 2205 MB | 8.5 |
 | MINERVA (ctx 2048, q8_0 KV, -lm none, FA, t=12) | **2816 MB** | 3116 MB | 7.8 |
-| Magnitude (vulkan, ctx 4096) | loads+serves* | - | - |
+| Magnitude (vulkan, ctx 4096) | **599.9 MB** | 4655 MB | 5728 MB abs | **100.5** |
 
-\* Magnitude verified end-to-end on this box: `model=Qwen3.5-4B-Instruct-Q4_K_M
-backend=vulkan ... serving http://127.0.0.1:PORT/v1/chat/completions`, 2.7 GB
-of weights in device storage, ~4 GB VRAM allocated, 251 s cold load. The
-chat request schema is OpenAI-shaped but rejects the bodies tried so far
-(HTTP 400) - request shape pending, engine proven. One harness lesson
-recorded: its log volume fills a 64 KB stdout pipe and deadlocks the
-process if not drained continuously (`tools/gpu_probe_shared_tri.py` now
-drains).
+\* Magnitude on the shared model: vulkan backend, weights in device storage
+(5.7 GB VRAM incl. workspace), host RSS 600 MB, commit 4655 MB,
+load 14.5 s warmed (251 s cold), **100.5 t/s** gen (329 t/s prompt). It is
+the only engine of the three that keeps the host side this lean - the
+weights never enter system RAM. Harness lessons recorded in
+`tools/gpu_probe_shared_tri.py`: magnitude needs `--context-tokens` (the
+native 262144 ctx fails its budget), a non-empty `model` name in the
+request body, readiness read from its log line `serving http://...`, and
+continuous stdout draining (a 64 KB pipe deadlocks the process).
 
 Readings:
 * MINERVA's planner predicted 2903 MB for the Qwen plan and measured 2816 MB - the RAM model holds.
