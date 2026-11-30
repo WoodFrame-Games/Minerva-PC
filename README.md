@@ -639,6 +639,37 @@ Readings:
   than the room-fit's 8 buys +8% for +654 MB. ub32 changes nothing here
   (CPU-bound remainder), and `-nkvo` costs 3x the wall (host KV sync).
 
+## RSS budget for the GPU path (live working-set trim)
+
+Cutting resident RAM on a GPU-offloaded run: the job-object working-set
+limit (`JOB_OBJECT_LIMIT_WORKING_SET`) fails with ERROR_INVALID_PARAMETER
+on this host, so MINERVA trims directly - `SetProcessWorkingSetSizeEx`
+with a **hard max** (flag `QUOTA_LIMITS_HARDWS_MAX_ENABLE`), re-applied by
+the runner's sampler whenever a sample exceeds the ceiling. Clean
+file-backed pages (the mmap'd weights already uploaded to the GPU) leave
+the resident set first and are re-faulted from the page cache on demand,
+so the cost is small. Self-check: 317 MB process trimmed to 102 MB under a
+100 MB cap.
+
+`pc tune --target rss --budget-mb N --ws-cap M` enforces it end-to-end:
+every rung runs under the resident ceiling, a rung whose measured peak
+exceeds it is rejected like any other miss.
+
+Measured on GigaChat4-37B-A4B (GPU path, ngl=9, ctx 2048, cap 22.5GB):
+
+| ws-cap | peak RSS | trims | gen t/s | wall |
+|--------|---------:|------:|--------:|-----:|
+| none | 17268 MB | 0 | 5.8-11.0 | 13-29 s |
+| 16000 | 16027 MB | 20 | 10.4 | 13.0 s |
+| 14000 | 14067 MB | 46 | 10.1 | 13.1 s |
+| 12000 | 12142 MB | 79 | 9.7 | 13.3 s |
+| **9000** | **9296 MB (-46%)** | 86 | 9.0 (-13%) | 14.1 s |
+
+The resident track follows the ceiling within ~3%; the speed cost is
+~1 t/s per 3 GB reclaimed. The tuner's own ladder run under
+`--ws-cap 12000` was observed holding the process at 12.5 GB WS when the
+run was cut short (the box was needed back).
+
 ## Three engines, one box (measured 2026-11-29, RTX 5060, 12 threads)
 
 GigaChat4-37B-A4B Q4_K_M (22.2 GB, 33 hybrid layers: 24 GatedDeltaNet +

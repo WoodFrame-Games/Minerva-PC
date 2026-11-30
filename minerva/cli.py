@@ -116,6 +116,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="budget metric: resident RAM, commit charge or VRAM")
     pc.add_argument("--vram-budget-mb", type=float, default=None,
                     help="explicit VRAM budget for --target vram")
+    pc.add_argument("--ws-cap", type=int, default=None,
+                    help="hard resident-set ceiling (live trim); rungs "
+                         "over it are rejected")
 
     v = sub.add_parser("validate", help="MINERVA 2.0 validation suite")
     v.add_argument("mode", choices=["samectx", "models", "quality",
@@ -296,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
             info["path"], bin_path=bin_path, prompt=args.prompt,
             budget_mb=budget, threads=args.threads,
             max_ctx=args.ctx, n_predict=args.n, target=args.target,
+            ws_cap_mb=args.ws_cap,
         )
         if result["accepted"]:
             a = result["accepted"]

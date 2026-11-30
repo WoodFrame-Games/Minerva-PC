@@ -194,11 +194,14 @@ class MemoryLimit:
     """
 
     def __init__(self, handle=None, limit_mb: int | None = None,
-                 limit_bytes: int | None = None):
+                 limit_bytes: int | None = None,
+                 working_set_mb: int | None = None):
         self.handle = handle
         self.limit_bytes = (
             int(limit_mb * 1024 * 1024) if limit_mb else int(limit_bytes or 0)
         )
+        self.working_set_bytes = (
+            int(working_set_mb * 1024 * 1024) if working_set_mb else None)
         self._job = None
         self.applied = False
         self.error: str | None = None
@@ -575,6 +578,34 @@ def gpu_nvml_memory() -> list[dict]:
     AdapterRAM caps at 4 GB and lies on bigger cards).
     """
     return gpu_adapters_registry()
+
+
+def trim_working_set(pid: int, max_bytes: int) -> bool:
+    """Trim a live process's resident set to a hard maximum (Windows).
+
+    SetProcessWorkingSetSizeEx with a hard max; the memory manager drops
+    the least-recently-used pages (clean file pages first - the mmap'd
+    weights already on the GPU), faulting them back on demand. Returns
+    True when the call was accepted.
+    """
+    if not IS_WINDOWS or max_bytes <= 0:
+        return False
+    k32 = ctypes.windll.kernel32
+    k32.SetProcessWorkingSetSizeEx.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_ulong]
+    k32.SetProcessWorkingSetSizeEx.restype = ctypes.c_int
+    handle = k32.OpenProcess(0x0400 | 0x0100, False, pid)  # QUERY|SET_QUOTA
+    if not handle:
+        return False
+    try:
+        # min must stay <= max or the call is INVALID_PARAMETER; the hard
+        # max must be ENABLED (QUOTA_LIMITS_HARDWS_MAX_ENABLE = 0x8)
+        floor = min(max_bytes, 64 * 1024)
+        ok = k32.SetProcessWorkingSetSizeEx(
+            handle, ctypes.c_size_t(floor), ctypes.c_size_t(max_bytes), 0x8)
+        return bool(ok)
+    finally:
+        k32.CloseHandle(handle)
 
 
 def gpu_fit_layers(weights_mb: float, per_layer_mb: float,

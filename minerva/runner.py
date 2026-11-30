@@ -23,10 +23,17 @@ _TS_RE = re.compile(r"Prompt:\s*([\d.]+)\s*t/s.*?Generation:\s*([\d.]+)\s*t/s", 
 
 
 def _monitor(pid: int, stop: threading.Event, stats: dict) -> None:
+    trims = 0
     while not stop.is_set():
         mem = sysinfo.process_memory(pid)
         if mem is not None:
             stats["samples"] += 1
+            ws_cap = stats.get("working_set_cap_mb")
+            if ws_cap and mem["rss_kb"] / 1024 > ws_cap:
+                if sysinfo.trim_working_set(
+                        pid, int(ws_cap * 1024 * 1024)):
+                    trims += 1
+                    stats["trims"] = trims
             stats["last_rss_kb"] = mem["rss_kb"]
             stats["max_rss_kb"] = max(stats["max_rss_kb"], mem["rss_kb"])
             stats["max_hwm_kb"] = max(stats["max_hwm_kb"], mem["hwm_kb"])
@@ -49,6 +56,7 @@ def _monitor(pid: int, stop: threading.Event, stats: dict) -> None:
 
 def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
         timeout: int = 900, rlimit_as_mb: int | None = None,
+        working_set_mb: int | None = None,
         label: str = "") -> dict:
     """Execute one generation and return measured metrics."""
     cmd = [bin_path] + planner.to_flags(
@@ -59,13 +67,15 @@ def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
         "samples": 0, "last_rss_kb": 0.0, "max_rss_kb": 0.0,
         "max_hwm_kb": 0.0, "max_vpeak_kb": 0.0, "max_vram_kb": 0.0,
         "want_gpu": bool(config.get("n_gpu_layers")),
+        "working_set_cap_mb": working_set_mb,
         "min_avail_kb": float("inf"), "limit_error": None,
     }
     stop = threading.Event()
     started = time.monotonic()
 
     limit = sysinfo.MemoryLimit(
-        handle=None, limit_mb=rlimit_as_mb or None
+        handle=None, limit_mb=rlimit_as_mb or None,
+        working_set_mb=working_set_mb,
     )
     gpu_baseline = (sysinfo.gpu_used_mb()
                     if config.get("n_gpu_layers") else None)
@@ -85,7 +95,7 @@ def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
         }
 
     # Windows: the job object can only be applied after the process exists.
-    if rlimit_as_mb and sysinfo.IS_WINDOWS:
+    if (rlimit_as_mb or working_set_mb) and sysinfo.IS_WINDOWS:
         limit.handle = int(proc._handle)  # type: ignore[attr-defined]
         limit.apply()
         if limit.error:
@@ -104,7 +114,7 @@ def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
     finally:
         stop.set()
         watcher.join(timeout=1)
-        if rlimit_as_mb and sysinfo.IS_WINDOWS:
+        if (rlimit_as_mb or working_set_mb) and sysinfo.IS_WINDOWS:
             limit.release()
 
     elapsed = round(time.monotonic() - started, 2)
@@ -131,6 +141,8 @@ def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
         "prompt_tps": prompt_ts,
         "gen_tps": gen_ts,
         "peak_rss_mb": round(stats["max_rss_kb"] / 1024, 1),
+        "final_rss_mb": round(stats["last_rss_kb"] / 1024, 1),
+        "trims": stats.get("trims", 0),
         "peak_hwm_mb": round(stats["max_hwm_kb"] / 1024, 1),
         "peak_vsize_mb": round(stats["max_vpeak_kb"] / 1024, 1),
         "peak_vram_mb": (round(max(0.0, stats.get("max_gpu_used_mb", 0.0)
@@ -144,6 +156,7 @@ def run(config: dict, prompt: str, *, bin_path: str, n_predict: int = 64,
         "returncode": rc,
         "ok": rc == 0 and bool(answer),
         "rlimit_as_mb": rlimit_as_mb,
+        "working_set_mb": working_set_mb,
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "stderr_tail": (err or "")[-400:],
         "cmd": cmd,

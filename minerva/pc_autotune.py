@@ -185,6 +185,7 @@ def build_ladder(info: dict, cores: int, *, threads: int | None = None,
 
 def run_bounded(cand: Candidate, info: dict, *, bin_path: str,
                 prompt: str, n_predict: int, cap_mb: int | None,
+                ws_cap_mb: int | None = None,
                 timeout: int = 300) -> dict:
     """One live attempt under the hard cap. Never raises."""
     cfg = cand.config(info)
@@ -192,6 +193,7 @@ def run_bounded(cand: Candidate, info: dict, *, bin_path: str,
         return runner.run(cfg, prompt, bin_path=bin_path,
                           n_predict=n_predict, timeout=timeout,
                           rlimit_as_mb=cap_mb or None,
+                          working_set_mb=ws_cap_mb,
                           label=cand.label())
     except Exception as exc:  # defensive: engine hates a config
         return {"ok": False, "error": str(exc), "peak_rss_mb": 0.0,
@@ -202,6 +204,7 @@ def optimize(model: str, *, bin_path: str, prompt: str,
              budget_mb: int | None = None, reserve_mb: int = 256,
              n_predict: int = 48, threads: int | None = None,
              max_ctx: int = 2048, target: str = "rss",
+             ws_cap_mb: int | None = None,
              verbose: bool = True) -> dict:
     """Select the cheapest config that answers within the budget.
 
@@ -251,10 +254,13 @@ def optimize(model: str, *, bin_path: str, prompt: str,
             print(f"[pc] try {cand.label()} pred~{pred:.0f}MB "
                   f"cap={cap}MB", file=sys.stderr)
         r = run_bounded(cand, info, bin_path=bin_path, prompt=prompt,
-                        n_predict=n_predict, cap_mb=cap)
+                        n_predict=n_predict, cap_mb=cap,
+                        ws_cap_mb=ws_cap_mb)
         score = quality.score_pair(prompt, r.get("answer", ""))
         peak = _peak(r)
         fits = r.get("ok") and peak <= cap
+        if ws_cap_mb:
+            fits = fits and (r.get("peak_rss_mb") or 0) <= ws_cap_mb
         rec = {
             "label": cand.label(), "predicted_mb": round(pred, 1),
             "ok": bool(r.get("ok")), "fits": bool(fits),
