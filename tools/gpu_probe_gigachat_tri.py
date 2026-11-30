@@ -4,7 +4,6 @@
              thread auto), only -c given (the model's native 1M ctx cannot
              allocate) and -n for token count
   minerva  - the same model through MINERVA's planner/tuner path
-  magnitude- handled separately once the family port lands
 
 Every leg samples system RAM/commit (GetProcessMemoryInfo) and adapter VRAM
 (nvidia-smi, 1Hz) around the child, and reads engine-reported throughput.
@@ -19,7 +18,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from minerva import gguf, planner, probe as device, runner, sysinfo  # noqa: E402
+from minerva import gguf, planner, probe as device, sysinfo  # noqa: E402
 
 GGUF = r"C:\Work\gguf\GigaChat4-37B-A4B-Q4_K_M\GigaChat4-37B-A4B-Q4_K_M.gguf"
 BIN_CPU = r"C:\Work\llama.cpp\build\bin\llama-cli.exe"        # stock CPU build
