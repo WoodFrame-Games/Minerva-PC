@@ -125,17 +125,21 @@ def build_ladder(info: dict, cores: int, *, threads: int | None = None,
         if info.get("layers") and free_vram:
             layers_fit = int(free_vram / (info["size_mb"]
                                           / max(1, info["layers"])))
-        variants = [999]
+        variants = [(999, False), (0, False)]
         if layers_fit:
-            variants.append(max(1, layers_fit))
-        variants.append(0)
-        for gpu_layers in variants:
+            # fitted offload two ways: staged (RSS-cheap, commit-heavy)
+            # and mmap'd (survives a hard commit cap; measured 8.5 t/s on
+            # GigaChat4 under 21.5GB vs 4.2 for mmap-only)
+            variants.append((max(1, layers_fit), False))
+            variants.append((max(1, layers_fit), True))
+        for gpu_layers, mmap in variants:
             for ctx in (max_ctx, max(128, max_ctx // 4)):
                 kv = "f16" if gpu_layers else "k8v4"
-                why = (f"gpu offload x{gpu_layers}" if gpu_layers
+                why = (f"gpu offload x{gpu_layers}"
+                       + (" mmap" if mmap else "") if gpu_layers
                        else "cpu fallback")
                 ladder.append(Candidate(
-                    ctx, kv, mmap=False, batch=min(512, ctx),
+                    ctx, kv, mmap=mmap, batch=min(512, ctx),
                     ubatch=min(128, max(32, ctx // 4)), threads=t,
                     gpu=gpu_layers, why=why))
     for ctx in (max_ctx, max_ctx // 2, max(128, max_ctx // 4)):

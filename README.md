@@ -556,7 +556,11 @@ Four ideas crossed the fence from Magnitude's engine into MINERVA:
    abort"), so MINERVA computes the offload count itself from the
    adapter's free VRAM minus a workspace reserve
    (`sysinfo.gpu_fit_layers`), and the GPU ladder spans full / fitted /
-   zero offload instead of a fixed 999.
+   zero offload instead of a fixed 999. Measured on GigaChat4-37B-A4B
+   under a 21.5 GB cap: fitted 8-of-33 layers on the 5060, mmap'd ->
+   **8.5 t/s, commit 6.0 GB, RSS 17.1 GB, VRAM 5.0 GB** - 2x the
+   mmap-only rung and 7.7x stock (the staged `-lm none` copy is what a
+   hard commit cap kills, so the fitted rung now ships both ways).
 3. **Cached plans (tuning records)** - Magnitude stores per-shape tuning
    records so the second load is fast; MINERVA's auto-tuner now stores its
    accepted plan (`runtime_profiles`) and offers it as the first ladder
