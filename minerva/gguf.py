@@ -6,6 +6,7 @@ Therefore it is fast even for multi-gigabyte GGUF files.
 from __future__ import annotations
 
 import json
+import re
 import struct
 from pathlib import Path
 
@@ -93,9 +94,10 @@ def analyze(path: str | Path) -> dict:
             kv[key] = r.value(r.u32())
 
         param_count = 0
+        expert_params = 0
         tensor_types: dict[str, int] = {}
         for _ in range(tensor_count):
-            r.string()  # tensor name
+            name = r.string()  # tensor name
             ndims = r.u32()
             dims = [r.u64() for _ in range(ndims)]
             ttype = r.u32()
@@ -104,6 +106,12 @@ def analyze(path: str | Path) -> dict:
             for d in dims:
                 product *= d
             param_count += product
+            # MoE expert tensors are the ones llama.cpp re-places with -cmoe /
+            # -ncmoe; counting them separately gives the dense/expert split
+            # the memory plan needs (both are quantized differently, so the
+            # split is applied to bytes, not params, by the caller)
+            if "_exps" in name or "expert" in name:
+                expert_params += product
             tensor_types[str(ttype)] = tensor_types.get(str(ttype), 0) + 1
 
     arch = str(kv.get("general.architecture", "unknown"))
@@ -117,6 +125,12 @@ def analyze(path: str | Path) -> dict:
     if not head_dim and head_count:
         head_dim = int(kv.get(p + "embedding_length", head_count)) // head_count
     sliding_window = int(kv.get(p + "attention.sliding_window", 0) or 0)
+    # Hybrid stacks (GatedDeltaNet, Mamba, GigaChat GDN) keep a recurrent
+    # state instead of a per-token KV cache in most layers; the cache only
+    # costs what the full-attention layers use.
+    interval = int(kv.get(p + "full_attention_interval", 0) or 0)
+    layer_types = kv.get(p + "attention.layer_types") or []
+    has_ssm = any(k.startswith(p + "ssm.") for k in kv)
 
     layers = int(kv.get(p + "block_count", 0) or 0)
     ctx = int(kv.get(p + "context_length", 0) or 0)
@@ -124,6 +138,16 @@ def analyze(path: str | Path) -> dict:
     file_type = (int(raw_ftype) & ~FTYPE_GUESSED) if raw_ftype is not None else None
     size_mb = round(path.stat().st_size / 1024 / 1024, 1)
 
+    if layer_types:
+        kv_layers = sum(1 for t in layer_types
+                        if "full" in str(t) or "attention" in str(t))
+    elif interval > 0:
+        kv_layers = (layers + interval - 1) // interval
+    else:
+        kv_layers = layers
+    kv_layers = max(1, min(layers or 1, kv_layers))
+
+    expert_share = round(expert_params / param_count, 4) if param_count else 0.0
     return {
         "path": str(path),
         "size_mb": size_mb,
@@ -133,7 +157,17 @@ def analyze(path: str | Path) -> dict:
         "file_type": file_type,
         "params": param_count,
         "params_b": round(param_count / 1e9, 3),
+        "expert_count": int(kv.get(p + "expert_count", 0) or 0),
+        "expert_params": expert_params,
+        "expert_share": expert_share,
+        "dense_per_layer_mb": round(size_mb * (1.0 - expert_share)
+                                    / max(1, layers), 1),
+        "expert_per_layer_mb": round(size_mb * expert_share
+                                     / max(1, layers), 1),
         "layers": layers,
+        "kv_layers": kv_layers,
+        "full_attention_interval": interval,
+        "has_ssm": has_ssm,
         "context_length": ctx,
         "embedding_length": int(kv.get(p + "embedding_length", 0) or 0),
         "head_count": head_count,
@@ -145,24 +179,96 @@ def analyze(path: str | Path) -> dict:
         "value_head_dim": value_dim,
         "tensor_count": tensor_count,
         "kv_per_token_bytes_f16": kv_bytes(info={
-            "layers": layers, "kv_heads": kv_heads, "head_dim": head_dim
+            "layers": layers, "kv_layers": kv_layers,
+            "kv_heads": kv_heads, "head_dim": head_dim
         }, ctx=1, dtype="f16"),
         "kv_per_token_bytes_q8_0": kv_bytes(info={
-            "layers": layers, "kv_heads": kv_heads, "head_dim": head_dim
+            "layers": layers, "kv_layers": kv_layers,
+            "kv_heads": kv_heads, "head_dim": head_dim
         }, ctx=1, dtype="q8_0"),
         "tensor_types": tensor_types,
     }
 
 
 def kv_bytes(info: dict, ctx: int, dtype: str = "q8_0") -> int:
-    """Size of K + V cache for a given context length."""
+    """Size of the KV cache for a given context length.
+
+    A measured geometry (``kv_per_token_f16``, from the engine's own
+    ``llama_kv_cache: size = ... (N cells, L layers)`` line) wins over the
+    metadata formula: it already knows which layers carry a cache (hybrid
+    stacks) and whether V exists at all (MLA keeps K only).
+
+    Without it, only the full-attention layers are counted - a
+    qwen35moe stack caches 1 layer in 4, and charging all 40 made the
+    planner over-estimate the cache 4x (320 MB predicted vs 80 MiB real
+    at ctx 4096) and cap context four times too early.
+    """
+    measured = info.get("kv_per_token_f16")
+    if measured:
+        return int(measured * ctx * (KV_BYTES_PER_ELEM.get(dtype, 2.0) / 2.0))
     per_elem = KV_BYTES_PER_ELEM.get(dtype, 2.0)
-    return int(2 * info["layers"] * ctx * info["kv_heads"]
+    kv_layers = int(info.get("kv_layers") or info.get("layers") or 0)
+    return int(2 * kv_layers * ctx * info["kv_heads"]
                * info["head_dim"] * per_elem)
 
 
 def kv_mb(info: dict, ctx: int, dtype: str = "q8_0") -> float:
     return round(kv_bytes(info, ctx, dtype) / 1024 / 1024, 1)
+
+
+_KV_SIZE_RE = re.compile(
+    r"llama_kv_cache: size =\s*([\d.]+) MiB \(\s*(\d+) cells,\s*(\d+) layers")
+_REC_RE = re.compile(r"llama_memory_recurrent: size =\s*([\d.]+) MiB")
+
+
+def probe_kv_geometry(model: str, bin_path: str, *, ctx: int = 128,
+                      timeout: int = 900) -> dict | None:
+    """Read the engine's own KV geometry from one tiny verbose load.
+
+    The GGUF metadata does not always say which layers carry a cache
+    (GigaChat4: 8 of 33) or whether V exists (MLA keeps K only), but the
+    engine prints it: ``llama_kv_cache: size = 36.00 MiB (4096 cells,
+    8 layers), K (f16): 36.00 MiB, V (f16): 0.00 MiB``. One load at ctx
+    128 costs a header read, not a full page-in.
+    """
+    import subprocess
+
+    clean = ""
+    try:
+        out = subprocess.run(
+            [bin_path, "-m", model, "-c", str(max(128, ctx)), "-n", "0",
+             "-v", "--no-warmup", "-st"],
+            capture_output=True, text=True, errors="replace", timeout=timeout)
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", (out.stdout or "")
+                       + "\n" + (out.stderr or ""))
+    except Exception:
+        return None
+    rows = [(float(m.group(1)), int(m.group(2)), int(m.group(3)))
+            for m in _KV_SIZE_RE.finditer(clean)]
+    if not rows:
+        return None
+    kv_mb_value, cells, n_layers = max(rows, key=lambda r: r[0])
+    if cells <= 0:
+        return None
+    rec = [float(m.group(1)) for m in _REC_RE.finditer(clean)]
+    return {
+        "kv_layers": n_layers,
+        "kv_cells": cells,
+        "kv_mb": kv_mb_value,
+        "kv_state_mb": max(rec) if rec else 0.0,
+        "kv_per_token_f16": kv_mb_value * 1024 * 1024 / cells,
+    }
+
+
+def apply_kv_geometry(info: dict, geometry: dict) -> dict:
+    """Fold a measured geometry into an analyze() result (in place)."""
+    info["kv_layers"] = geometry["kv_layers"]
+    info["kv_per_token_f16"] = geometry["kv_per_token_f16"]
+    info["kv_state_mb"] = round(geometry["kv_state_mb"], 1)
+    info["kv_measured_at_ctx"] = geometry["kv_cells"]
+    info["kv_per_token_bytes_f16"] = int(geometry["kv_per_token_f16"])
+    info["kv_per_token_bytes_q8_0"] = int(geometry["kv_per_token_f16"] / 2)
+    return info
 
 
 if __name__ == "__main__":

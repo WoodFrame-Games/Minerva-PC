@@ -610,7 +610,10 @@ workspace (ubatch 32) - VRAM minimization that costs nothing.
 ## GigaChat4-37B-A4B: the full CPU/GPU matrix (ctx 2048, job cap 22.5GB)
 
 22.2 GB MoE, 33 layers (24 GatedDeltaNet + 9 MLA), 192 experts,
-~672 MB per layer, 76 KB f16-KV per token. `tools/gigachat_matrix.py`,
+~672 MB per layer, and a cache of **9 KB f16 per token** - measured, not
+estimated: 8 of 33 layers carry a cache and MLA keeps K only, so the
+metadata formula (74 KB/token) over-charged this model 8x and capped its
+context 12 times too early (22k planned, 262k live). `tools/gigachat_matrix.py`,
 every config a fresh process, live RSS/commit/VRAM sampling:
 
 | config | peak RSS | commit | VRAM (engine) | gen t/s | wall |
@@ -789,3 +792,122 @@ New modules: `query_analyzer.py`, `router.py`, `task_matcher.py`,
 `quality_router.py`, `cascade.py`, `orchestrator.py`, `routing_optimizer.py`,
 `validation7.py`. New SQLite tables: `query_metrics`, `routing_decisions`,
 `task_results`, `routing_profiles`.
+
+## Memory optimization points, measured (2026-11-30)
+
+Five levers were put on the bench on this box (RTX 5060 8 GB, 16 threads,
+26 GB free). Every number below is a live process: RSS/commit from
+GetProcessMemoryInfo at 20 ms, VRAM as an nvidia-smi delta, t/s from the
+engine. Warm runs - the first touch of an 11-22 GB file is disk, not engine.
+
+### 1. The expert split beats the layer split (implemented)
+
+-ngl N splits *every* tensor of a layer, experts included; a 35B-A3B
+layer bills 255 MB of experts of which 8 of 256 rows are used per token.
+-ncmoe N (or -cmoe) keeps the experts host-side and puts all
+dense/attention on the device. Same VRAM, different partitioning:
+
+Qwen3.6-35B-A3B IQ2_M, ctx 4096, 8 threads:
+
+| placement | RSS MB | commit MB | VRAM MB | gen t/s |
+|---|---:|---:|---:|---:|
+| -ngl 18 (old planner point) | 8443 | 5850 | 4994 | 16.9 |
+| -ngl 99 -ncmoe 30 | 6334 | 4964 | 4136 | 24.6 |
+| -ngl 99 -ncmoe 28 | 7996 | 5527 | 4681 | 24.3 |
+| -ngl 99 -ncmoe 24 | 8358 | 6350 | 5487 | **28.9** |
+| -ngl 99 -ncmoe 22 | 9241 | 6855 | 5317 | 24.3 |
+| -ngl 99 -ncmoe 20 | 9763 | 7314 | 5532 | 21.8 |
+| -ngl 99 -ncmoe 16 | 11302 | 8281 | 5444 | 19.3 |
+| -ngl 99 -ncmoe 8 | - | - | - | load refused |
+
+GigaChat4-37B-A4B Q4_K_M, ctx 4096, 48 tokens:
+
+| placement | RSS MB | commit MB | VRAM MB | gen t/s |
+|---|---:|---:|---:|---:|
+| -ngl 9 (old point) | 16665 | 6799 | 5322 | 9.5 |
+| -ngl 99 -cmoe | 14171 | 3150 | 2112 | 11.8 |
+| -ngl 99 -ncmoe 30 | 14813 | 4568 | 3535 | **13.2** |
+| -ngl 99 -ncmoe 26 | 16693 | 7282 | 5526 | 12.7 |
+
+pc_autotune.build_ladder now derives -ncmoe rungs from the GGUF tensor
+names (gguf.analyze reports expert_share, expert_per_layer_mb,
+dense_per_layer_mb): dense goes to the device whole, experts fill the
+remaining VRAM layer by layer. pc tune --prefer speed on the 35B moved
+from 16.9 t/s @ 8443 MB RSS to **27.0 t/s @ 7731 MB RSS / 5434 MB commit**
+- +60% speed at less memory. planner.to_flags/	o_server_flags emit
+-cmoe / -ncmoe N.
+
+### 2. KV accounting was 4x-8x wrong on hybrid stacks (implemented)
+
+gguf.kv_bytes charged every layer for K+V. The engine's own line for the
+35B says llama_kv_cache: size = 80.00 MiB (4096 cells, 10 layers) - one
+layer in four caches, so 20 KB/token, not 80 KB. GigaChat4: 36 MiB and
+8 layers, K only - 9 KB/token, not 74 KB, plus a 50 MB constant recurrent
+state (DeltaNet). Live proof of the consequence, ctx 4096 -> 32768 on the
+35B (ncmoe 30): commit +618 MB, VRAM +588 MB, where the old formula
+predicted +2240 MB.
+
+gguf.analyze now reads ull_attention_interval / ttention.layer_types
+and gguf.probe_kv_geometry reads the engine's printed geometry from one
+-v -n 0 load, which is exact for cases metadata cannot express (MLA keeps
+no V; GigaChat4's attention map is not in the GGUF). Planner result for
+GigaChat4 at --ctx 262144: **22112 -> 182431 tokens**, and the live engine
+runs 262144 at 9.8 t/s (RSS 14172, commit 8136, VRAM 5155) where the old
+plan refused it.
+
+### 3. Working-set trim buys RSS with speed, and nothing else
+
+Same config (35B, ncmoe 30, ctx 8192) through 
+unner.run with and without
+a working-set cap:
+
+| cap | peak RSS MB | commit MB | trims | gen t/s |
+|---|---:|---:|---:|---:|
+| none | 7430 | 5069 | 0 | 24.3 |
+| 6000 MB | 6055 | 5060 | 51 | 21.1 |
+| 4500 MB | 4664 | 5056 | 73 | 16.9 |
+
+Three GB of RSS for a third of the speed, and **commit does not move at
+all** (5069 -> 5056): the pages are file-backed, so trimming them converts
+resident memory into page faults, not into freed commit. Consequences for
+the tuner: apply the cap only when the budget is on RSS, never when
+--target commit; and the 20 ms trim loop is 51 calls in 7 s - one trim per
+rung at the RSS plateau would land near the same RSS with fewer refaults.
+
+### 4. Batch/ubatch: no effect on host memory here (measured, not assumed)
+
+35B, ctx 4096: -b 512 -ub 128 8443 MB / 16.9 t/s vs -b 128 -ub 32
+8447 MB / 15.8 t/s - inside noise. The batch size prices the *compute*
+buffers, which live in VRAM here (sched_reserve: Vulkan0 compute buffer
+size = 262.00 MiB, GigaChat4 401.07 MiB) and only scale with prefill
+length. Do not spend ladder rungs on ubatch for a short-prompt host-RAM
+target; do keep -ub in the VRAM plan for long prompts.
+
+### 5. Remaining blind spots (not implemented yet)
+
+* **Weights are counted as fully resident.** estimate_rss_mb adds the
+  whole file, but with mmap only touched pages count: GigaChat4 predicted
+  23170 MB, measured 14172 MB at ncmoe 30. That is what still caps its
+  context at 182k instead of 1M. A residency fraction per load mode
+  (mmap ~0.64, -lm none 1.0) would close it.
+* **Host overhead constant is 8x high.** COMPUTE_OVERHEAD_MB = 192 while
+  the engine prints Vulkan_Host compute buffer size = 20-30 MiB; the
+  262-401 MB Vulkan compute buffer is VRAM, covered by the 1200 MB reserve,
+  not by this constant.
+* **Recurrent state is unmodeled.** 50 MB (GigaChat4) / 63 MB (35B) of
+  constant RSS per context - irrelevant at 8k, relevant when stacking many
+  small contexts.
+* **kv_mb_mixed assumes K == V.** k8v4 averages the two caches; on an
+  MLA model V is zero, so the mixed codec's saving is understated. The
+  measured per-token geometry makes this a two-line fix.
+* **prefer=speed runs every rung.** 25 candidates on the 35B, ~10 of them
+  expensive; an early stop when a rung is within 5% of the current best
+  would cut tuning wall time by more than half.
+* **Cosmetic:** an accepted rung still prints 
+eject: quality failed (None)
+  because the accept branch falls through into the verbose reject printer.
+
+Tools: 	ools/mem_opt_probe.py (single flag set, live sampler),
+	ools/ws_trim_ab.py (cap A/B through 
+unner.run).
+

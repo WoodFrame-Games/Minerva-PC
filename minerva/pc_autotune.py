@@ -29,7 +29,8 @@ class Candidate:
     """One rung of the ladder. Predicted RAM decides the order."""
 
     def __init__(self, ctx: int, kv: str, *, mmap: bool, batch: int,
-                 ubatch: int, threads: int, why: str, gpu: int = 0):
+                 ubatch: int, threads: int, why: str, gpu: int = 0,
+                 cpu_moe: int = 0):
         self.ctx = ctx
         self.kv = kv
         self.mmap = mmap
@@ -38,6 +39,7 @@ class Candidate:
         self.threads = threads
         self.why = why
         self.gpu = gpu
+        self.cpu_moe = cpu_moe
 
     def predicted_rss(self, info: dict) -> float:
         return planner.estimate_rss_mb(
@@ -57,6 +59,7 @@ class Candidate:
             "flash_attn": True,
             "mmap": self.mmap,
             "n_gpu_layers": self.gpu,
+            "cpu_moe": self.cpu_moe or None,
             "safety": planner.DEFAULT_SAFETY,
             "reserve_mb": planner.DEFAULT_RESERVE_MB,
             "overhead_mb": planner.COMPUTE_OVERHEAD_MB,
@@ -71,8 +74,9 @@ class Candidate:
 
     def label(self) -> str:
         g = f" gpu={self.gpu:>3}" if self.gpu else " gpu=  0"
+        moe = f" moe=cpu{self.cpu_moe}" if self.cpu_moe else ""
         return (f"ctx={self.ctx:>5} kv={self.kv:>4} "
-                f"b={self.batch:>3}/{self.ubatch:>3} t={self.threads:>2}{g} "
+                f"b={self.batch:>3}/{self.ubatch:>3} t={self.threads:>2}{g}{moe} "
                 f"lm={'mmap' if self.mmap else 'none'} ({self.why})")
 
 
@@ -102,7 +106,43 @@ def cached_candidate(model: str) -> Candidate | None:
         batch=accepted.get("batch") or min(512, ctx),
         ubatch=accepted.get("ubatch") or min(128, max(32, ctx // 4)),
         threads=threads, gpu=accepted.get("gpu_layers") or 0,
+        cpu_moe=accepted.get("cpu_moe") or 0,
         why=f"cached plan ({label})")
+
+
+def _moe_candidates(info: dict, max_ctx: int, threads: int,
+                    free_vram: float | None) -> list[Candidate]:
+    """Expert-offload rungs for a MoE file (-ncmoe), ordered by VRAM room.
+
+    The GGUF's tensor names give the split: expert tensors are ~86% of a
+    35B-A3B file, dense/attention the rest. Dense goes to the device
+    whole (it is small), experts fill whatever VRAM remains, layer by
+    layer, and the rest stay in host RAM behind mmap.
+    """
+    layers = int(info.get("layers") or 0)
+    expert_mb = info.get("expert_per_layer_mb") or 0.0
+    dense_mb = info.get("dense_per_layer_mb") or 0.0
+    if not (info.get("expert_count") and layers and expert_mb > 0):
+        return []
+    room = free_vram if free_vram is not None else 0.0
+    if room <= 0:
+        return []
+    # one compute-graph reserve, then dense, then as many expert layers
+    spare = max(0.0, room - 1200.0 - dense_mb * layers)
+    fit = int(spare / expert_mb)
+    fit = max(0, min(layers, fit))
+    rungs = []
+    for n_cpu in (layers - fit, layers - fit // 2, layers):
+        n_cpu = max(0, min(layers, n_cpu))
+        if any(r.cpu_moe == n_cpu for r in rungs):
+            continue
+        for ctx in (max_ctx, max(128, max_ctx // 4)):
+            rungs.append(Candidate(
+                ctx, "f16", mmap=True, batch=min(512, ctx),
+                ubatch=min(128, max(32, ctx // 4)), threads=threads,
+                gpu=layers, cpu_moe=n_cpu,
+                why=f"moe split: experts of {n_cpu}/{layers} layers on host"))
+    return rungs
 
 
 def build_ladder(info: dict, cores: int, *, threads: int | None = None,
@@ -177,6 +217,16 @@ def build_ladder(info: dict, cores: int, *, threads: int | None = None,
                     ctx, kv, mmap=mmap, batch=min(512, ctx),
                     ubatch=min(128, max(32, ctx // 4)), threads=t,
                     gpu=gpu_layers, why=why))
+        # MoE tensor-role split goes ahead of the layer split: -ngl splits
+        # every tensor of a layer (attention AND experts), so an 8-of-256
+        # expert layer bills its whole 230 MB against VRAM; -ncmoe keeps
+        # the experts host-side and offloads only the dense part.
+        # Measured, Qwen3.6-35B-A3B ctx 4096: -ngl 18 -> 16.9 t/s at
+        # 8443 MB RSS / 4994 MB VRAM; -ngl 99 -ncmoe 30 -> 24.6 t/s at
+        # 6334 MB RSS / 4136 MB VRAM.
+        moe = _moe_candidates(info, max_ctx, t, free_vram)
+        if moe:
+            ladder[0:0] = moe
     if commit_budget_mb is not None:
         # the commit plan first: mmap, device KV, host KV by codec fit,
         # then the shrunk-context fallback of the same shape
@@ -244,6 +294,7 @@ def optimize(model: str, *, bin_path: str, prompt: str,
              max_ctx: int = 2048, target: str = "rss",
              ws_cap_mb: int | None = None,
              prefer: str = "budget",
+             kv_probe: bool = True,
              verbose: bool = True) -> dict:
     """Select the cheapest config that answers within the budget.
 
@@ -256,6 +307,23 @@ def optimize(model: str, *, bin_path: str, prompt: str,
     if target not in ("rss", "commit", "vram"):
         raise ValueError(target)
     info = gguf.analyze(model)
+    # Hybrid stacks (DeltaNet/SSM/MLA) do not cache every layer, and MLA
+    # keeps no V at all: the metadata formula over-charged GigaChat4's KV
+    # 8x (297 MB predicted vs 36 MiB real at ctx 4096) and capped its
+    # context at 22k where the live engine runs 262k. One tiny verbose
+    # load reads the truth from the engine.
+    if kv_probe and bin_path and (info.get("has_ssm")
+                                  or info.get("full_attention_interval")
+                                  or (info.get("kv_layers") or 0)
+                                  < info.get("layers", 0)):
+        geometry = gguf.probe_kv_geometry(model, bin_path)
+        if geometry:
+            gguf.apply_kv_geometry(info, geometry)
+            if verbose:
+                print(f"[pc] measured KV geometry: {geometry['kv_layers']} "
+                      f"layers, {geometry['kv_per_token_f16'] / 1024:.1f} "
+                      f"KB/token f16, state {geometry['kv_state_mb']:.0f}MB",
+                      file=sys.stderr)
     probed = device.probe()
     cores = probed["cpu"]["cores"]
     avail = probed["memory"]["available_mb"]
@@ -319,6 +387,7 @@ def optimize(model: str, *, bin_path: str, prompt: str,
             "answer": r.get("answer", ""),
             "ctx": cand.ctx, "kv": cand.kv, "mmap": cand.mmap,
             "gpu_layers": cand.gpu,
+            "cpu_moe": cand.cpu_moe,
             "batch": cand.batch, "ubatch": cand.ubatch,
             "threads": cand.threads,
         }

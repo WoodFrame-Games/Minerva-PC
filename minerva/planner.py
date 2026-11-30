@@ -292,6 +292,23 @@ def baseline_config(info: dict, *, threads: int = 4) -> dict:
     }
 
 
+def _moe_flags(config: dict) -> list[str]:
+    """MoE placement: experts stay on the host, dense/attention go to the
+    device. Layer-splitting (-ngl N) partitions *every* tensor of a layer,
+    including its experts, so a 274 MB/layer MoE wastes VRAM on expert rows
+    it uses 8 of; -ncmoe splits by tensor role instead.
+
+    Measured on Qwen3.6-35B-A3B IQ2_M (ctx 4096): -ngl 18 -> 16.9 t/s at
+    8443 MB RSS / 4994 MB VRAM; -ngl 99 -ncmoe 24 -> 28.9 t/s at 8358 MB
+    RSS / 5487 MB VRAM. GigaChat4-37B-A4B: -ngl 9 -> 9.5 t/s, -cmoe ->
+    11.8 t/s at 54% less commit, -ncmoe 30 -> 13.2 t/s.
+    """
+    if config.get("cpu_moe"):
+        return ["-cmoe"] if config["cpu_moe"] is True \
+            else ["-ncmoe", str(int(config["cpu_moe"]))]
+    return []
+
+
 def to_flags(config: dict, *, prompt: str, n_predict: int = 64,
              single_turn: bool = True) -> list[str]:
     """Translate a plan into llama-cli arguments."""
@@ -322,6 +339,7 @@ def to_flags(config: dict, *, prompt: str, n_predict: int = 64,
         flags += ["--cache-type-v", kv_v]
     if config.get("n_gpu_layers"):
         flags += ["-ngl", str(config["n_gpu_layers"])]
+    flags += _moe_flags(config)
     if config.get("no_thinking"):
         # newer Qwen MoE models spend the budget in a reasoning block by
         # default; disable it for the run
@@ -354,6 +372,7 @@ def to_server_flags(config: dict, *, port: int, host: str = "127.0.0.1") -> list
         flags += ["-ctk", kv, "-ctv", kv]
     if config.get("n_gpu_layers"):
         flags += ["-ngl", str(config["n_gpu_layers"])]
+    flags += _moe_flags(config)
     if config.get("kv_offload") is False:
         flags += ["-nkvo"]
     return flags
