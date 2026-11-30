@@ -59,8 +59,8 @@ def _tps_llama(text):
     return (float(m.group(1)), float(m.group(2))) if m else (None, None)
 
 
-def run_llama_cli(flags, n, gpu=False):
-    cmd = [BIN_CPU] + flags
+def run_llama_cli(flags, n, gpu=False, binary=None):
+    cmd = [binary or BIN_CPU] + flags
     print(f"[run] {' '.join(cmd)}", flush=True)
     t0 = time.monotonic()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
@@ -168,6 +168,9 @@ def main():
     ap.add_argument("--legs", default="stock,minerva,magnitude")
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--threads", type=int, default=12)
+    ap.add_argument("--bin", default=None,
+                    help="llama-cli binary for the stock/minerva legs "
+                         "(default: the CPU build)")
     ap.add_argument("--device", default="vulkan",
                     help="magnitude backend: vulkan|cuda|cpu")
     args = ap.parse_args()
@@ -185,7 +188,7 @@ def main():
         if leg == "stock":
             rows["stock"] = run_llama_cli(
                 ["-m", args.model, "-p", PROMPT, "-n", str(args.n),
-                 "-c", "2048"], args.n)
+                 "-c", "2048"], args.n, binary=args.bin)
         elif leg == "minerva":
             try:
                 cfg = planner.make_plan(info, probed["memory"],
@@ -193,7 +196,7 @@ def main():
                                         threads=args.threads)
                 rows["minerva"] = run_llama_cli(
                     planner.to_flags(cfg, prompt=PROMPT, n_predict=args.n),
-                    args.n)
+                    args.n, binary=args.bin)
                 rows["minerva"]["plan"] = {
                     "ctx": cfg["ctx"], "kv": cfg["kv_dtype"],
                     "threads": cfg["threads"], "est_rss": cfg["estimated_rss_mb"]}
