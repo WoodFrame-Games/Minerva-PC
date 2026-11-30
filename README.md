@@ -571,6 +571,24 @@ Four ideas crossed the fence from Magnitude's engine into MINERVA:
    per-attempt records now carry the target metric and the plan, so a
    run reads like the engine's own accounting.
 
+## VRAM budgeting (`pc tune --target vram --vram-budget-mb N`)
+
+The VRAM analogue of the RAM budget: layers are fitted to the adapter's
+free space, the KV cache moves to the host (`-nkvo`) when it does not fit
+beside them (weights degrade first, KV last), and acceptance reads the
+measured adapter usage. Measured on Qwen3.5-4B (ctx 2048, vulkan;
+desktop baseline ~1.25 GB of the absolute figures):
+
+| config | VRAM abs | engine VRAM | gen t/s |
+|--------|---------:|------------:|--------:|
+| full offload (`-ngl 999`) | 2743 MB | ~1480 MB | 65-92 |
+| `--vram-budget-mb 2500` (16 layers, KV on host) | **1536 MB** | ~280 MB | 13.4 |
+| `--vram-budget-mb 1500` (3 layers, KV on host) | **682 MB** | ~0 MB | 10.4 |
+
+Two budgets, one honesty: cutting VRAM 5x costs tokens/s because the
+CPU-side layers take over - the tuner picks the rung that fits the stated
+budget, and the trade is the operator's to make.
+
 ## Three engines, one box (measured 2026-11-29, RTX 5060, 12 threads)
 
 GigaChat4-37B-A4B Q4_K_M (22.2 GB, 33 hybrid layers: 24 GatedDeltaNet +

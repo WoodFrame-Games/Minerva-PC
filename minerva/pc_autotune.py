@@ -44,7 +44,7 @@ class Candidate:
             info, self.ctx, self.kv, planner.COMPUTE_OVERHEAD_MB)
 
     def config(self, info: dict) -> dict:
-        return {
+        cfg = {
             "engine": "MINERVA",
             "model": info["path"],
             "quant": info["quant"],
@@ -63,6 +63,11 @@ class Candidate:
             "estimated_rss_mb": planner.estimate_rss_mb(
                 info, self.ctx, self.kv, planner.COMPUTE_OVERHEAD_MB),
         }
+        if getattr(self, "kv_offload", None) is not None:
+            cfg["kv_offload"] = self.kv_offload
+        if getattr(self, "vram_budget", None) is not None:
+            cfg["vram_budget_mb"] = self.vram_budget
+        return cfg
 
     def label(self) -> str:
         g = f" gpu={self.gpu:>3}" if self.gpu else " gpu=  0"
@@ -101,7 +106,8 @@ def cached_candidate(model: str) -> Candidate | None:
 
 
 def build_ladder(info: dict, cores: int, *, threads: int | None = None,
-                 max_ctx: int = 2048, gpu: bool = False) -> list[Candidate]:
+                 max_ctx: int = 2048, gpu: bool = False,
+                 vram_budget_mb: float | None = None) -> list[Candidate]:
     """Quality-first ladder: cheapest-RAM first, floor last.
 
     Order matters twice - it is both the search order (first success wins)
@@ -125,6 +131,24 @@ def build_ladder(info: dict, cores: int, *, threads: int | None = None,
         if info.get("layers") and free_vram:
             layers_fit = int(free_vram / (info["size_mb"]
                                           / max(1, info["layers"])))
+        if vram_budget_mb is not None:
+            # an explicit VRAM budget replaces the "everything fits"
+            # rungs with budget-fitted ones (weights degrade first, KV
+            # last), and its rungs carry kv_offload to the host
+            plan = planner.vram_plan(info, max_ctx, "f16",
+                                     vram_budget_mb=vram_budget_mb)
+            for ctx in (max_ctx, max(128, max_ctx // 4)):
+                cand = Candidate(ctx, "f16", mmap=True,
+                                 batch=min(512, ctx),
+                                 ubatch=min(128, max(32, ctx // 4)),
+                                 threads=t, gpu=plan["n_gpu_layers"],
+                                 why=f"vram budget {vram_budget_mb}MB "
+                                     f"({plan['reason']}, kv_offload="
+                                     f"{plan['kv_offload']})")
+                cand.kv_offload = plan["kv_offload"]
+                cand.vram_budget = vram_budget_mb
+                ladder.append(cand)
+            return ladder
         variants = [(999, False), (0, False)]
         if layers_fit:
             # fitted offload two ways: staged (RSS-cheap, commit-heavy)
@@ -187,7 +211,7 @@ def optimize(model: str, *, bin_path: str, prompt: str,
                       job-object ProcessMemoryLimit / pagefile charge);
                       mmap wins there, `-lm none` loses its edge
     """
-    if target not in ("rss", "commit"):
+    if target not in ("rss", "commit", "vram"):
         raise ValueError(target)
     info = gguf.analyze(model)
     probed = device.probe()
@@ -197,7 +221,8 @@ def optimize(model: str, *, bin_path: str, prompt: str,
                                   * planner.DEFAULT_SAFETY))
     has_gpu = bool(sysinfo.gpu_adapters_registry())
     ladder = build_ladder(info, cores, threads=threads, max_ctx=max_ctx,
-                          gpu=has_gpu)
+                          gpu=has_gpu, vram_budget_mb=budget_mb
+                          if target == "vram" else None)
     cached = cached_candidate(model)
     if cached is not None:
         ladder.insert(0, cached)
@@ -207,6 +232,8 @@ def optimize(model: str, *, bin_path: str, prompt: str,
     def _peak(r: dict) -> float:
         if target == "commit":
             return r.get("peak_vsize_mb") or 0.0
+        if target == "vram":
+            return r.get("peak_vram_mb") or 0.0
         return r.get("peak_rss_mb") or 0.0
 
     if verbose:

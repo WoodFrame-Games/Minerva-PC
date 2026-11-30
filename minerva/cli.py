@@ -111,8 +111,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="top-of-ladder context")
     pc.add_argument("--n", type=int, default=48)
     pc.add_argument("--bin", default=None)
-    pc.add_argument("--target", choices=["rss", "commit"], default="rss",
-                    help="budget metric: resident RAM or commit charge")
+    pc.add_argument("--target", choices=["rss", "commit", "vram"],
+                    default="rss",
+                    help="budget metric: resident RAM, commit charge or VRAM")
+    pc.add_argument("--vram-budget-mb", type=float, default=None,
+                    help="explicit VRAM budget for --target vram")
 
     v = sub.add_parser("validate", help="MINERVA 2.0 validation suite")
     v.add_argument("mode", choices=["samectx", "models", "quality",
@@ -284,9 +287,14 @@ def main(argv: list[str] | None = None) -> int:
                                     threads=args.threads)
             _dump({"model": info["path"], "rows": rows})
             return 0
+        budget = args.budget_mb
+        if budget is None and args.target == "vram":
+            # under --target vram the vram budget is THE budget: it bounds
+            # the fitted plan and the measured acceptance
+            budget = args.vram_budget_mb
         result = pc_autotune.optimize(
             info["path"], bin_path=bin_path, prompt=args.prompt,
-            budget_mb=args.budget_mb, threads=args.threads,
+            budget_mb=budget, threads=args.threads,
             max_ctx=args.ctx, n_predict=args.n, target=args.target,
         )
         if result["accepted"]:
