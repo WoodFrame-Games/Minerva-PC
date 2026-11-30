@@ -589,6 +589,24 @@ Two budgets, one honesty: cutting VRAM 5x costs tokens/s because the
 CPU-side layers take over - the tuner picks the rung that fits the stated
 budget, and the trade is the operator's to make.
 
+### The speed/VRAM frontier (sweep, Qwen3.5-4B, ctx 2048, vulkan)
+
+| config | engine VRAM | gen t/s | t/s per GB |
+|--------|------------:|--------:|-----------:|
+| full offload, ubatch 128 | 1625 MB | 86.7 | 53 |
+| full offload, ubatch 64 | 1610 MB | 85.3 | 53 |
+| **full offload, ubatch 32** | **1564 MB** | **89.5** | **57** |
+| 28/32 layers, ubatch 64 | 1265 MB | 35.8 | 28 |
+| 24/32 layers, ubatch 64 | 1018 MB | 26.0 | 26 |
+| 16/32 layers, ubatch 64 | 475 MB | 16.1 | 34 |
+
+The knee is a cliff, not a slope: full offload is **both** the fastest
+**and** the leanest per token, and ubatch 32 beats 128 on both axes
+(smaller GPU workspace, no sync tax). Below ~1.6 GB of engine VRAM the
+curve falls off: the next usable point is 16 layers / 475 MB / 16 t/s.
+Recommendation for this box: keep every layer on the GPU and shrink the
+workspace (ubatch 32) - VRAM minimization that costs nothing.
+
 ## Three engines, one box (measured 2026-11-29, RTX 5060, 12 threads)
 
 GigaChat4-37B-A4B Q4_K_M (22.2 GB, 33 hybrid layers: 24 GatedDeltaNet +
