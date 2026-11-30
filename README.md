@@ -607,6 +607,38 @@ curve falls off: the next usable point is 16 layers / 475 MB / 16 t/s.
 Recommendation for this box: keep every layer on the GPU and shrink the
 workspace (ubatch 32) - VRAM minimization that costs nothing.
 
+## GigaChat4-37B-A4B: the full CPU/GPU matrix (ctx 2048, job cap 22.5GB)
+
+22.2 GB MoE, 33 layers (24 GatedDeltaNet + 9 MLA), 192 experts,
+~672 MB per layer, 76 KB f16-KV per token. `tools/gigachat_matrix.py`,
+every config a fresh process, live RSS/commit/VRAM sampling:
+
+| config | peak RSS | commit | VRAM (engine) | gen t/s | wall |
+|--------|---------:|-------:|-------------:|--------:|-----:|
+| cpu mmap kv=f16 | 24121 MB | 17531 MB | - | 1.4 | 214 s |
+| cpu mmap kv=k8v4 | 25239 MB | 17531 MB | - | 1.1 | 263 s |
+| cpu mmap kv=q8_0 | 25149 MB | 17531 MB | - | 1.0 | 197 s |
+| cpu mmap kv=k8v4 t=4 | 25370 MB | 17529 MB | - | 1.0 | 242 s |
+| cpu mmap kv=k8v4 t=16 | 25539 MB | 17536 MB | - | 0.5 | 290 s |
+| cpu mmap kv=k8v4 ctx=8192 | 25837 MB | 17599 MB | - | 1.2 | 132 s |
+| cpu `-lm none` q8_0 | 21870 MB | 22044 MB | - | **rc=0xC0000409** | 70 s |
+| gpu mmap ngl=4 | 16345 MB | 3264 MB | 939 MB | 2.4 | 83 s |
+| gpu mmap ngl=8 | 17104 MB | 6045 MB | 3689 MB | 10.0 | 15 s |
+| **gpu mmap ngl=9** | 17219 MB | 6652 MB | 4343 MB | **10.8** | **13 s** |
+| gpu mmap ngl=8 ub32 | 17050 MB | 6005 MB | 3685 MB | 10.1 | 13 s |
+| gpu mmap ngl=8 `-nkvo` | 17121 MB | 6043 MB | 3665 MB | 9.2 | 38 s |
+| gpu `-lm none` ngl=8 (no cap) | 16693 MB | 23275 MB | 4683 MB | 0.2 | 494 s |
+
+Readings:
+* **Every CPU config thrashes**: RSS 24-25 GB against 20 GB available -
+  this model wants a GPU path, period. KV codec barely matters (MoE
+  dominates), 16 threads is *worse* than 8 (contention on the swap path).
+* `-lm none` without a GPU is fatal: the 22 GB staging copy dies on the
+  cap (`0xC0000409`), and without a cap it thrashes to 0.2 t/s.
+* **The knee on GPU: ngl=9 (10.8 t/s, VRAM 4.3 GB)** - one MLA layer more
+  than the room-fit's 8 buys +8% for +654 MB. ub32 changes nothing here
+  (CPU-bound remainder), and `-nkvo` costs 3x the wall (host KV sync).
+
 ## Three engines, one box (measured 2026-11-29, RTX 5060, 12 threads)
 
 GigaChat4-37B-A4B Q4_K_M (22.2 GB, 33 hybrid layers: 24 GatedDeltaNet +
