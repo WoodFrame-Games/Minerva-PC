@@ -670,6 +670,41 @@ The resident track follows the ceiling within ~3%; the speed cost is
 `--ws-cap 12000` was observed holding the process at 12.5 GB WS when the
 run was cut short (the box was needed back).
 
+## Huge context without the RSS price (Qwen2.5-1.5B, ctx 262144)
+
+The KV cache is the context's whole memory price. Measured at ctx 262144
+with full GPU offload (Vulkan, `-lm none`, mmap off):
+
+| KV codec | peak RSS | commit | VRAM (engine) | gen t/s |
+|----------|---------:|-------:|-------------:|--------:|
+| f16 | **fails** (7.2GB cache > room) | 7390 MB | 3001 MB | - |
+| q8_0 | 1223 MB | 5286 MB | 3747 MB | 75.2 |
+| **k8v4** (K q8_0, V q4_0) | **1155 MB** | 4388 MB | 947 MB | 98.6 |
+| q4_0 | 1220 MB | 3595 MB | 3053 MB | **122.8** |
+
+RSS is **flat ~1.2 GB across every working codec** - the cache lives in
+VRAM, the host keeps only weights + workspace. The codec is a speed/commit
+choice, not an RSS choice: q4_0 is fastest and has the smallest commit.
+This is also what the GigaChat sweep showed at 512k (RSS 9.7 GB flat
+across 8k-512k) and it generalizes: **huge context on the GPU path costs
+host RSS nothing; on the CPU path it costs linearly.**
+
+### Automatic selection (KV-first joint fit)
+
+`vram_plan` now fits the **KV cache to the VRAM room first** (it is the
+context's price and belongs on the device), then fills what remains with
+layers - the old order pushed the cache to host RAM and capped the
+context. Auto result on Qwen at `--ctx 262144 --target vram
+--vram-budget-mb 7000`:
+
+| rung | verdict |
+|------|---------|
+| ctx 262144, q8_0 KV on device | rejected: commit spike over the 7000MB job cap (honest) |
+| **ctx 65536, q8_0 KV on device, gpu=65** | **accepted: RSS 2030 MB, 136.9 t/s** |
+
+The tuner finds the largest context that survives the budget and keeps
+the cache on the device, not in host RSS.
+
 ## Three engines, one box (measured 2026-11-29, RTX 5060, 12 threads)
 
 GigaChat4-37B-A4B Q4_K_M (22.2 GB, 33 hybrid layers: 24 GatedDeltaNet +
