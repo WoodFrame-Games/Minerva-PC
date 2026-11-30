@@ -32,7 +32,7 @@ ap.add_argument("--ubatch", type=int, default=128)
 ap.add_argument("--batch", type=int, default=512)
 ap.add_argument("--ws-cap", type=int, default=9500,
                 help="hard resident-set ceiling in MB (the trim lags the "
-                     "cap by ~3%, so 9500 holds a 9.3GB peak)")
+                     "cap by ~3%%, so 9500 holds a 9.3GB peak)")
 ap.add_argument("--commit-cap", type=int, default=22500,
                 help="job-object ProcessMemoryLimit in MB (host commit)")
 ap.add_argument("--model", default=GGUF)
