@@ -60,9 +60,16 @@ def main() -> int:
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--timeout", type=int, default=1800)
+    ap.add_argument("--long", action="store_true",
+                    help="~1460-token prompt: touches a wide expert set")
     a = ap.parse_args()
 
-    cmd = [BIN, "-m", a.model, "-p", PROMPT, "-n", str(a.n),
+    prompt = PROMPT
+    if a.long:
+        prompt = ("You are a coding assistant. Here is the repository "
+                  "context. " * 120) + PROMPT
+
+    cmd = [BIN, "-m", a.model, "-p", prompt, "-n", str(a.n),
            "-c", str(a.ctx), "-t", "8", "-tb", "8", "-fa", "on",
            "--no-warmup", "--temp", "0", "-s", "42", "-st"] + a.extra.split()
 
