@@ -133,22 +133,32 @@ def build_ladder(info: dict, cores: int, *, threads: int | None = None,
             layers_fit = int(free_vram / (info["size_mb"]
                                           / max(1, info["layers"])))
         if vram_budget_mb is not None:
-            # an explicit VRAM budget replaces the "everything fits"
-            # rungs with budget-fitted ones (weights degrade first, KV
-            # last), and its rungs carry kv_offload to the host
-            plan = planner.vram_plan(info, max_ctx, "f16",
-                                     vram_budget_mb=vram_budget_mb)
+            # an explicit VRAM budget: three legal allocations per ctx -
+            # KV-first (cache on the device, fewer layers), layers-first
+            # (MoE expert layers on the device, host KV) and a tight
+            # layers-first (matching stock packing - measured 22 layers +
+            # f16 KV on Qwen3.6-35B-A3B at 6943MB). The tuner measures
+            # all three; the budget decides.
             for ctx in (max_ctx, max(128, max_ctx // 4)):
-                cand = Candidate(ctx, plan["kv_codec"], mmap=True,
-                                 batch=min(512, ctx),
-                                 ubatch=min(128, max(32, ctx // 4)),
-                                 threads=t, gpu=plan["n_gpu_layers"],
-                                 why=f"vram budget {vram_budget_mb}MB "
-                                     f"({plan['reason']}, kv_offload="
-                                     f"{plan['kv_offload']})")
-                cand.kv_offload = plan["kv_offload"]
-                cand.vram_budget = vram_budget_mb
-                ladder.append(cand)
+                for label, kwargs in (
+                        ("kv-first", {}),
+                        ("layers-first", {"kv_first": False}),
+                        ("layers-tight", {"kv_first": False,
+                                          "reserve_mb": 300})):
+                    plan = planner.vram_plan(info, ctx, "f16",
+                                             vram_budget_mb=vram_budget_mb,
+                                             **kwargs)
+                    cand = Candidate(ctx, plan["kv_codec"], mmap=True,
+                                     batch=min(512, ctx),
+                                     ubatch=min(128, max(32, ctx // 4)),
+                                     threads=t,
+                                     gpu=plan["n_gpu_layers"],
+                                     why=f"vram {vram_budget_mb}MB {label} "
+                                         f"({plan['reason']}, kv_offload="
+                                         f"{plan['kv_offload']})")
+                    cand.kv_offload = plan["kv_offload"]
+                    cand.vram_budget = vram_budget_mb
+                    ladder.append(cand)
             return ladder
         variants = [(999, False), (0, False)]
         if layers_fit:
@@ -233,6 +243,7 @@ def optimize(model: str, *, bin_path: str, prompt: str,
              n_predict: int = 48, threads: int | None = None,
              max_ctx: int = 2048, target: str = "rss",
              ws_cap_mb: int | None = None,
+             prefer: str = "budget",
              verbose: bool = True) -> dict:
     """Select the cheapest config that answers within the budget.
 
@@ -312,14 +323,17 @@ def optimize(model: str, *, bin_path: str, prompt: str,
             "threads": cand.threads,
         }
         attempts.append(rec)
-        # Accept the first rung that answers AND respects the budget.
+        # Accept the first rung that answers AND respects the budget;
+        # with --prefer speed every budget-shaped rung is tried and the
+        # fastest accepted one wins.
         if fits and score in (1, None):
             rec["accepted"] = True
             if verbose:
                 print(f"[pc] ACCEPT {cand.label()} "
                       f"target({target})={peak:.0f}MB "
                       f"gen={r.get('gen_tps')}t/s", file=sys.stderr)
-            break
+            if prefer != "speed":
+                break
         if verbose:
             if not r.get("ok"):
                 why = ("killed by the memory bound (job object)"
@@ -333,8 +347,20 @@ def optimize(model: str, *, bin_path: str, prompt: str,
                   f"(rss={r.get('peak_rss_mb')} quality={score})",
                   file=sys.stderr)
 
+    accepted_all = [a for a in attempts if a.get("accepted")]
+    if prefer == "speed" and len(accepted_all) > 1:
+        best = max(accepted_all, key=lambda a: a.get("gen_tps") or 0)
+        for a in accepted_all:
+            if a is not best:
+                a["accepted"] = False
+        accepted_all = [best]
+        if verbose:
+            print(f"[pc] prefer=speed: {best['label']} "
+                  f"{best.get('gen_tps')}t/s", file=sys.stderr)
+
     result = {
         "model": model, "bin": bin_path, "prompt": prompt,
+        "prefer": prefer,
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "host": {"cores": cores, "available_mb": avail,
                  "gpu": sysinfo.gpu_adapters_registry()},

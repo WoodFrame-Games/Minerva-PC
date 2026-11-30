@@ -111,6 +111,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="top-of-ladder context")
     pc.add_argument("--n", type=int, default=48)
     pc.add_argument("--bin", default=None)
+    pc.add_argument("--prefer", choices=["budget", "speed"],
+                    default="budget",
+                    help="'speed' tries every budget-shaped rung and "
+                         "keeps the fastest that fits")
     pc.add_argument("--target", choices=["rss", "commit", "vram"],
                     default="rss",
                     help="budget metric: resident RAM, commit charge or VRAM")
@@ -299,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
             info["path"], bin_path=bin_path, prompt=args.prompt,
             budget_mb=budget, threads=args.threads,
             max_ctx=args.ctx, n_predict=args.n, target=args.target,
-            ws_cap_mb=args.ws_cap,
+            ws_cap_mb=args.ws_cap, prefer=args.prefer,
         )
         if result["accepted"]:
             a = result["accepted"]
