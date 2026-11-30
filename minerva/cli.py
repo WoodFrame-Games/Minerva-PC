@@ -123,6 +123,9 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--ws-cap", type=int, default=None,
                     help="hard resident-set ceiling (live trim); rungs "
                          "over it are rejected")
+    pc.add_argument("--speed-slack", type=float, default=0.05,
+                    help="--prefer speed: stop once a rung is this far "
+                         "behind the best accepted speed")
 
     v = sub.add_parser("validate", help="MINERVA 2.0 validation suite")
     v.add_argument("mode", choices=["samectx", "models", "quality",
@@ -304,6 +307,7 @@ def main(argv: list[str] | None = None) -> int:
             budget_mb=budget, threads=args.threads,
             max_ctx=args.ctx, n_predict=args.n, target=args.target,
             ws_cap_mb=args.ws_cap, prefer=args.prefer,
+            speed_slack=args.speed_slack,
         )
         if result["accepted"]:
             a = result["accepted"]

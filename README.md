@@ -883,31 +883,45 @@ size = 262.00 MiB, GigaChat4 401.07 MiB) and only scale with prefill
 length. Do not spend ladder rungs on ubatch for a short-prompt host-RAM
 target; do keep -ub in the VRAM plan for long prompts.
 
-### 5. Remaining blind spots (not implemented yet)
+### 5. What the plan now charges, and what it still does not
 
-* **Weights are counted as fully resident.** estimate_rss_mb adds the
-  whole file, but with mmap only touched pages count: GigaChat4 predicted
-  23170 MB, measured 14172 MB at ncmoe 30. That is what still caps its
-  context at 182k instead of 1M. A residency fraction per load mode
-  (mmap ~0.64, -lm none 1.0) would close it.
-* **Host overhead constant is 8x high.** COMPUTE_OVERHEAD_MB = 192 while
-  the engine prints Vulkan_Host compute buffer size = 20-30 MiB; the
-  262-401 MB Vulkan compute buffer is VRAM, covered by the 1200 MB reserve,
-  not by this constant.
-* **Recurrent state is unmodeled.** 50 MB (GigaChat4) / 63 MB (35B) of
-  constant RSS per context - irrelevant at 8k, relevant when stacking many
-  small contexts.
-* **kv_mb_mixed assumes K == V.** k8v4 averages the two caches; on an
-  MLA model V is zero, so the mixed codec's saving is understated. The
-  measured per-token geometry makes this a two-line fix.
-* **prefer=speed runs every rung.** 25 candidates on the 35B, ~10 of them
-  expensive; an early stop when a rung is within 5% of the current best
-  would cut tuning wall time by more than half.
-* **Cosmetic:** an accepted rung still prints 
-eject: quality failed (None)
-  because the accept branch falls through into the verbose reject printer.
+Implemented in this pass:
 
-Tools: 	ools/mem_opt_probe.py (single flag set, live sampler),
-	ools/ws_trim_ab.py (cap A/B through 
-unner.run).
+* **Resident weights.** estimate_rss_mb prices mmap weights at
+  planner.MMAP_RESIDENT = 0.70 of the file (measured 0.57-0.76 across the
+  heavy runs) instead of the whole file; -lm none still pays full size.
+  Candidate.predicted_host_mb narrows it further for offload: with a MoE
+  split only the expert tensors stay host-side, with -ngl N the
+  offloaded layers leave. Prediction error on the 35B went from +36%
+  (11501 MB predicted / 8443 measured) to +3% (7324 / 7526).
+* **Measured graph charges.** COMPUTE_OVERHEAD_MB is now the measured
+  host buffer (32 MB, was 192), and DEVICE_COMPUTE_MB = 410 MB is
+  subtracted from free VRAM before any KV placement decision.
+* **Recurrent state.** kv_state_mb (50 MB GigaChat4 / 63 MB 35B) is
+  carried through estimate_rss_mb, vram_plan (device side) and
+  commit_plan, and drops out of host RSS when the KV is on the device.
+* **k8v4 without the K==V assumption.** kv_bytes_mixed splits the
+  measured per-token figure into its K and V halves and, when the engine
+  reports a K-only cache (MLA), stops pretending V can be quantized.
+* **Context caps.** GigaChat4 at --ctx 262144 with mmap: 22112 before,
+  262144 now (estimated RSS 16757 MB against 14172 measured, i.e. still
+  conservative), and the 35B keeps 262144 with 2560 MB of q8_0 cache.
+* **Tuning cost.** --prefer speed stops when an accepted rung falls
+  --speed-slack (5%) behind the best (25 candidates -> 2-3 live runs),
+  and each accepted rung is re-run once so a cold first rung is not
+  judged at half speed (10.1 vs 22.3 t/s on the 35B). Measured result of
+  the whole pass: pc tune --prefer speed picks ctx 4096, moe=cpu29,
+  **25.7 t/s at 7526 MB RSS / 5188 MB commit**.
 
+Still open:
+
+* **VRAM overshoot spills silently.** -ncmoe below the fit point pushes
+  WDDM to shared memory: ncmoe 16 ran at 11302 MB RSS / 19.3 t/s instead
+  of failing. A VRAM check between rungs would name it instead of letting
+  it look like a bad config.
+* **WORKSPACE_MB = 700 is unattributed.** Measured commit with mmap and
+  device KV is ~5000 MB on an 11 GB file; the split between graph, Vulkan
+  host allocations and WDDM bookkeeping is not broken down yet.
+* **-nkvo is a straight trade, not a plan.** At ctx 262144 on GigaChat4
+  it costs +1159 MB RSS / +604 MB commit for -561 MB VRAM (9.8 -> 8.6
+  t/s); the planner still places KV all-or-nothing.

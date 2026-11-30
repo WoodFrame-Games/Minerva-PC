@@ -41,9 +41,33 @@ class Candidate:
         self.gpu = gpu
         self.cpu_moe = cpu_moe
 
+    def predicted_host_mb(self, info: dict) -> float:
+        """Weights that actually become host RSS, not the whole file.
+
+        - mmap: only touched pages are resident (measured 0.57-0.76 of the
+          file on the heavy MoE runs);
+        - MoE split (`-ncmoe`): the dense/attention part lives in VRAM, so
+          only the expert tensors stay host-side;
+        - `-ngl N`: the offloaded layers leave the host.
+        """
+        fraction = planner.MMAP_RESIDENT if self.mmap else 1.0
+        share = 1.0
+        if self.cpu_moe:
+            share = info.get("expert_share") or 1.0
+        elif self.gpu:
+            layers = max(1, int(info.get("layers") or 1))
+            share = max(0.0, 1.0 - min(layers, self.gpu) / layers)
+        return info["size_mb"] * share * fraction
+
     def predicted_rss(self, info: dict) -> float:
-        return planner.estimate_rss_mb(
-            info, self.ctx, self.kv, planner.COMPUTE_OVERHEAD_MB)
+        weights = self.predicted_host_mb(info)
+        if self.kv == "k8v4":
+            kv_mb = planner.kv_mb_mixed(info, self.ctx, "k8v4")
+        else:
+            kv_mb = gguf.kv_mb(info, self.ctx, self.kv)
+        state = 0.0 if getattr(self, "kv_offload", None) is True else \
+            float(info.get("kv_state_mb") or 0.0)
+        return round(weights + kv_mb + state + planner.HOST_COMPUTE_MB, 1)
 
     def config(self, info: dict) -> dict:
         cfg = {
@@ -62,9 +86,8 @@ class Candidate:
             "cpu_moe": self.cpu_moe or None,
             "safety": planner.DEFAULT_SAFETY,
             "reserve_mb": planner.DEFAULT_RESERVE_MB,
-            "overhead_mb": planner.COMPUTE_OVERHEAD_MB,
-            "estimated_rss_mb": planner.estimate_rss_mb(
-                info, self.ctx, self.kv, planner.COMPUTE_OVERHEAD_MB),
+            "overhead_mb": planner.HOST_COMPUTE_MB,
+            "estimated_rss_mb": self.predicted_rss(info),
         }
         if getattr(self, "kv_offload", None) is not None:
             cfg["kv_offload"] = self.kv_offload
@@ -295,6 +318,8 @@ def optimize(model: str, *, bin_path: str, prompt: str,
              ws_cap_mb: int | None = None,
              prefer: str = "budget",
              kv_probe: bool = True,
+             speed_slack: float = 0.05,
+             repeat_accept: bool = True,
              verbose: bool = True) -> dict:
     """Select the cheapest config that answers within the budget.
 
@@ -355,6 +380,8 @@ def optimize(model: str, *, bin_path: str, prompt: str,
 
     attempts: list[dict] = []
     floor_predicted = None
+    best_speed = 0.0
+    accepted_count = 0
     for cand in ladder:
         pred = cand.predicted_rss(info)
         if floor_predicted is None:
@@ -394,15 +421,50 @@ def optimize(model: str, *, bin_path: str, prompt: str,
         attempts.append(rec)
         # Accept the first rung that answers AND respects the budget;
         # with --prefer speed every budget-shaped rung is tried and the
-        # fastest accepted one wins.
+        # fastest accepted one wins - but not to the end: once two rungs
+        # are in and a new one falls `speed_slack` behind the best, the
+        # rest of the ladder is a downhill walk. (25 candidates on the
+        # 35B, ~10 of them expensive runs.)
         if fits and score in (1, None):
             rec["accepted"] = True
+            # The first rung pays the page-in of the weights; the engine's
+            # own t/s does not, so a cold first rung loses against warm
+            # later ones by 2x on an 11 GB MoE (10.1 vs 22.3 t/s measured).
+            # Under --prefer speed the accepted rung is re-run once and the
+            # better timing wins; peaks keep the worse of the two so the
+            # budget stays honest.
+            if prefer == "speed" and repeat_accept:
+                again = run_bounded(cand, info, bin_path=bin_path,
+                                    prompt=prompt, n_predict=n_predict,
+                                    cap_mb=cap, ws_cap_mb=ws_cap_mb)
+                if again.get("ok"):
+                    rec["warm_gen_tps"] = again.get("gen_tps")
+                    rec["gen_tps"] = max(rec.get("gen_tps") or 0.0,
+                                         again.get("gen_tps") or 0.0)
+                    for key in ("peak_rss_mb", "peak_vsize_mb",
+                                "peak_vram_mb", "peak_hwm_mb"):
+                        rec[key] = max(rec.get(key) or 0.0,
+                                       again.get(key) or 0.0)
+                    peak = max(peak, _peak(again))
+                    rec["target_peak_mb"] = round(peak, 1)
             if verbose:
                 print(f"[pc] ACCEPT {cand.label()} "
                       f"target({target})={peak:.0f}MB "
-                      f"gen={r.get('gen_tps')}t/s", file=sys.stderr)
+                      f"gen={rec.get('gen_tps')}t/s", file=sys.stderr)
             if prefer != "speed":
                 break
+            speed = rec.get("gen_tps") or 0.0
+            if speed:
+                best_speed = max(best_speed, speed)
+                accepted_count += 1
+            if (accepted_count >= 2 and speed
+                    and speed < best_speed * (1.0 - speed_slack)):
+                if verbose:
+                    print(f"[pc] stop: {speed:.1f} t/s is below "
+                          f"{100 * speed_slack:.0f}% of the best "
+                          f"{best_speed:.1f} t/s", file=sys.stderr)
+                break
+            continue
         if verbose:
             if not r.get("ok"):
                 why = ("killed by the memory bound (job object)"
@@ -435,6 +497,11 @@ def optimize(model: str, *, bin_path: str, prompt: str,
                  "gpu": sysinfo.gpu_adapters_registry()},
         "cap_mb": cap, "budget_source": "flag" if budget_mb else "probe",
         "target": target,
+        "speed_slack": speed_slack,
+        "kv_geometry": {k: info[k] for k in (
+            "kv_layers", "kv_measured_at_ctx", "kv_per_token_f16",
+            "kv_state_mb", "kv_k_only", "expert_share",
+            "dense_per_layer_mb", "expert_per_layer_mb") if k in info},
         "attempts": attempts,
         "accepted": next((a for a in attempts if a.get("accepted")), None),
         "floor_predicted_mb": round(floor_predicted or 0, 1),

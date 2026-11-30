@@ -190,6 +190,28 @@ def analyze(path: str | Path) -> dict:
     }
 
 
+def kv_bytes_mixed(info: dict, ctx: int, kv_k: str, kv_v: str) -> int:
+    """KV cache bytes for separate K and V codecs.
+
+    A measured geometry wins (see ``kv_bytes``); with one, half of the
+    per-token figure is K and half is V - unless the cache is K-only
+    (MLA), where V does not exist and a mixed codec's saving vanishes.
+    """
+    measured = info.get("kv_per_token_f16")
+    if measured:
+        ratio_k = KV_BYTES_PER_ELEM.get(kv_k, 2.0) / 2.0
+        if info.get("kv_k_only"):
+            return int(measured * ctx * ratio_k)
+        ratio_v = KV_BYTES_PER_ELEM.get(kv_v, 2.0) / 2.0
+        return int(measured / 2.0 * ctx * (ratio_k + ratio_v))
+    kv_layers = int(info.get("kv_layers") or info.get("layers") or 0)
+    elems = kv_layers * ctx * info["kv_heads"] * info["head_dim"]
+    total = elems * KV_BYTES_PER_ELEM.get(kv_k, 2.0)
+    if not info.get("kv_k_only"):
+        total += elems * KV_BYTES_PER_ELEM.get(kv_v, 2.0)
+    return int(total)
+
+
 def kv_bytes(info: dict, ctx: int, dtype: str = "q8_0") -> int:
     """Size of the KV cache for a given context length.
 
@@ -203,13 +225,7 @@ def kv_bytes(info: dict, ctx: int, dtype: str = "q8_0") -> int:
     planner over-estimate the cache 4x (320 MB predicted vs 80 MiB real
     at ctx 4096) and cap context four times too early.
     """
-    measured = info.get("kv_per_token_f16")
-    if measured:
-        return int(measured * ctx * (KV_BYTES_PER_ELEM.get(dtype, 2.0) / 2.0))
-    per_elem = KV_BYTES_PER_ELEM.get(dtype, 2.0)
-    kv_layers = int(info.get("kv_layers") or info.get("layers") or 0)
-    return int(2 * kv_layers * ctx * info["kv_heads"]
-               * info["head_dim"] * per_elem)
+    return kv_bytes_mixed(info, ctx, dtype, dtype)
 
 
 def kv_mb(info: dict, ctx: int, dtype: str = "q8_0") -> float:
@@ -217,8 +233,37 @@ def kv_mb(info: dict, ctx: int, dtype: str = "q8_0") -> float:
 
 
 _KV_SIZE_RE = re.compile(
-    r"llama_kv_cache: size =\s*([\d.]+) MiB \(\s*(\d+) cells,\s*(\d+) layers")
+    r"llama_kv_cache: size =\s*([\d.]+) MiB \(\s*(\d+) cells,\s*(\d+) layers"
+    r".*?K \([^)]*\):\s*([\d.]+) MiB,\s*V \([^)]*\):\s*([\d.]+) MiB", re.S)
 _REC_RE = re.compile(r"llama_memory_recurrent: size =\s*([\d.]+) MiB")
+
+
+def parse_kv_geometry(text: str) -> dict | None:
+    """Parse a llama.cpp verbose log into a KV geometry record.
+
+    Two lines carry everything: the cache's total/cells/layer count and
+    the recurrent state (DeltaNet/SSM) that lives beside it.
+    """
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", text or "")
+    rows = [(float(m.group(1)), int(m.group(2)), int(m.group(3)),
+             float(m.group(4)), float(m.group(5)))
+            for m in _KV_SIZE_RE.finditer(clean)]
+    if not rows:
+        return None
+    kv_mb_value, cells, n_layers, k_mb, v_mb = max(rows, key=lambda r: r[0])
+    if cells <= 0:
+        return None
+    rec = [float(m.group(1)) for m in _REC_RE.finditer(clean)]
+    return {
+        "kv_layers": n_layers,
+        "kv_cells": cells,
+        "kv_mb": kv_mb_value,
+        "kv_k_mb": k_mb,
+        "kv_v_mb": v_mb,
+        "kv_k_only": v_mb <= 0.0,
+        "kv_state_mb": max(rec) if rec else 0.0,
+        "kv_per_token_f16": kv_mb_value * 1024 * 1024 / cells,
+    }
 
 
 def probe_kv_geometry(model: str, bin_path: str, *, ctx: int = 128,
@@ -233,37 +278,21 @@ def probe_kv_geometry(model: str, bin_path: str, *, ctx: int = 128,
     """
     import subprocess
 
-    clean = ""
     try:
         out = subprocess.run(
             [bin_path, "-m", model, "-c", str(max(128, ctx)), "-n", "0",
              "-v", "--no-warmup", "-st"],
             capture_output=True, text=True, errors="replace", timeout=timeout)
-        clean = re.sub(r"\x1b\[[0-9;]*m", "", (out.stdout or "")
-                       + "\n" + (out.stderr or ""))
+        return parse_kv_geometry((out.stdout or "") + "\n" + (out.stderr or ""))
     except Exception:
         return None
-    rows = [(float(m.group(1)), int(m.group(2)), int(m.group(3)))
-            for m in _KV_SIZE_RE.finditer(clean)]
-    if not rows:
-        return None
-    kv_mb_value, cells, n_layers = max(rows, key=lambda r: r[0])
-    if cells <= 0:
-        return None
-    rec = [float(m.group(1)) for m in _REC_RE.finditer(clean)]
-    return {
-        "kv_layers": n_layers,
-        "kv_cells": cells,
-        "kv_mb": kv_mb_value,
-        "kv_state_mb": max(rec) if rec else 0.0,
-        "kv_per_token_f16": kv_mb_value * 1024 * 1024 / cells,
-    }
 
 
 def apply_kv_geometry(info: dict, geometry: dict) -> dict:
     """Fold a measured geometry into an analyze() result (in place)."""
     info["kv_layers"] = geometry["kv_layers"]
     info["kv_per_token_f16"] = geometry["kv_per_token_f16"]
+    info["kv_k_only"] = bool(geometry.get("kv_k_only"))
     info["kv_state_mb"] = round(geometry["kv_state_mb"], 1)
     info["kv_measured_at_ctx"] = geometry["kv_cells"]
     info["kv_per_token_bytes_f16"] = int(geometry["kv_per_token_f16"])

@@ -8,7 +8,15 @@ from __future__ import annotations
 
 from . import gguf
 
-COMPUTE_OVERHEAD_MB = 192   # measured safety margin for graphs / buffers
+HOST_COMPUTE_MB = 32      # measured: "Vulkan_Host compute buffer size = 20-30 MiB"
+DEVICE_COMPUTE_MB = 410   # measured: "Vulkan0 compute buffer size = 262-401 MiB"
+COMPUTE_OVERHEAD_MB = HOST_COMPUTE_MB  # alias: the host-side graph charge
+# Resident share of a memory-mapped file after a run. Measured on this box
+# (20 ms sampler, ctx 4096, warm): GigaChat4 -ncmoe 30 14777/22176 = 0.67,
+# Qwen3.6-35B -ncmoe 30 6234/10989 = 0.57, -ngl 18 8343/10989 = 0.76.
+# Pages nobody touches never become RSS; the spread is which experts the
+# token stream happened to route through.
+MMAP_RESIDENT = 0.70
 MIN_CONTEXT = 128
 DEFAULT_RESERVE_MB = 256
 DEFAULT_SAFETY = 0.90
@@ -29,17 +37,31 @@ def kv_split_mode(kv: str) -> tuple[str, str]:
 
 def kv_mb_mixed(info: dict, ctx: int, kv: str) -> float:
     kv_k, kv_v = kv_split_mode(kv)
-    return round((gguf.kv_bytes(info, ctx, kv_k)
-                  + gguf.kv_bytes(info, ctx, kv_v)) / 2 / 1024 / 1024, 1)
+    return round(gguf.kv_bytes_mixed(info, ctx, kv_k, kv_v) / 1024 / 1024, 1)
 
 
 def estimate_rss_mb(info: dict, ctx: int, kv_dtype: str = "q8_0",
-                    overhead_mb: int = COMPUTE_OVERHEAD_MB) -> float:
+                    overhead_mb: int | None = None, *,
+                    mmap: bool = False,
+                    resident: float | None = None,
+                    kv_on_host: bool = True) -> float:
+    """Predicted host RSS.
+
+    `mmap` prices the weights at their measured resident share instead of
+    the whole file: a 22 GB MoE reports 23170 MB by file size and sits at
+    14172 MB live, which is why its context used to be capped 12x early.
+    `-lm none` (mmap=False) keeps the full file charge - staged weights are
+    anonymous memory, all of it resident.
+    """
+    fraction = (MMAP_RESIDENT if resident is None else resident) if mmap else 1.0
+    weights_mb = info["size_mb"] * fraction
     if kv_dtype == "k8v4":
         kv_mb = kv_mb_mixed(info, ctx, "k8v4")
     else:
         kv_mb = gguf.kv_mb(info, ctx, kv_dtype)
-    return round(info["size_mb"] + kv_mb + overhead_mb, 1)
+    state_mb = (info.get("kv_state_mb") or 0.0) if kv_on_host else 0.0
+    overhead = COMPUTE_OVERHEAD_MB if overhead_mb is None else overhead_mb
+    return round(weights_mb + kv_mb + state_mb + overhead, 1)
 
 
 def kv_cache_table(info: dict, ctx_list: tuple[int, ...] = (512, 1024, 2048, 4096, 8192)) -> list[dict]:
@@ -102,17 +124,20 @@ def vram_plan(info: dict, ctx: int, kv: str, *, vram_budget_mb: float,
     total = sum(a["dedicated_mb"] for a in rows)
     used = sysinfo.gpu_used_mb() or 0.0
     room = max(0.0, min(vram_budget_mb, total - used) - reserve_mb)
+    # the recurrent state (DeltaNet/SSM) rides with the cache: 50 MB on
+    # GigaChat4, 63 MB on qwen35moe, constant in context length
+    state_mb = float(info.get("kv_state_mb") or 0.0)
     per_layer = per_layer_mb(info)
     if kv_first:
         # The cache is the context's price and belongs on the fastest
         # memory; the layers take the remainder.
-        kv = fit_kv_codec(info, ctx, room)
+        kv = fit_kv_codec(info, ctx, max(0.0, room - state_mb))
         kv_mb = kv_codec_mb(info, ctx, kv)
-        if kv_mb > room:
+        if kv_mb + state_mb > room:
             kv_offload = False
             layers = int(room / per_layer) if per_layer else 0
         else:
-            room -= kv_mb
+            room -= kv_mb + state_mb
             layers = int(room / per_layer) if per_layer else 0
     else:
         # Layers first, cache in the remainder: on MoE the expert layers
@@ -120,20 +145,22 @@ def vram_plan(info: dict, ctx: int, kv: str, *, vram_budget_mb: float,
         # vs 18 layers on Qwen3.6-35B-A3B -> 18.9 vs 5.7 t/s.
         layers = int(room / per_layer) if per_layer else 0
         kv = fit_kv_codec(info, ctx,
-                          max(0.0, room - layers * per_layer))
+                          max(0.0, room - layers * per_layer - state_mb))
         kv_mb = kv_codec_mb(info, ctx, kv)
-        if kv_mb > room - layers * per_layer:
+        if kv_mb + state_mb > room - layers * per_layer:
             kv_offload = False
             kv = "q4_0"
             kv_mb = 0.0
+            state_mb = 0.0
     if layers <= 0:
         kv_offload = False  # no room for anything: KV follows to the host
+        state_mb = 0.0
     return {
         "n_gpu_layers": max(0, layers),
         "kv_offload": kv_offload,
         "kv_codec": kv if kv_offload else "q4_0",
         "est_vram_mb": round(max(0.0, layers * per_layer)
-                              + (kv_mb if kv_offload else 0), 1),
+                              + (kv_mb + state_mb if kv_offload else 0), 1),
         "budget_mb": vram_budget_mb,
         "reason": f"{max(0, layers)} layers x {per_layer:.0f}MB"
                   + (f" + KV {kv}" if kv_offload else " (KV on host)"),
@@ -151,17 +178,19 @@ def commit_plan(info: dict, ctx: int, *, budget_mb: float,
     private charge inside `budget_mb`.
     """
     # 1. weights: mmap first (file pages are not commit); -lm none only
-    #    when the budget still has room for the staging copy.
-    weights_commit = 0.0 if True else info["size_mb"]
+    #    when the budget still has room for the staging copy. The staging
+    #    copy is anonymous and fully charged, so it is priced at full size.
     plan = {"kv_placement": "device", "kv_codec": "f16",
             "load_mode": "mmap", "est_commit_mb": WORKSPACE_MB,
             "est_workspace_mb": WORKSPACE_MB}
     room = budget_mb - WORKSPACE_MB
-    # 2. KV on the device if the adapter has room; else host by codec
+    # 2. KV on the device if the adapter has room beside the compute
+    #    buffer (measured 262-401 MB); else host by codec
     kv_on_device = False
     if vram_free_mb is not None:
         for codec in ("f16", "q8_0", "k8v4", "q4_0"):
-            if kv_codec_mb(info, ctx, codec) <= vram_free_mb:
+            if kv_codec_mb(info, ctx, codec) <= max(
+                    0.0, vram_free_mb - DEVICE_COMPUTE_MB):
                 plan.update(kv_placement="device", kv_codec=codec,
                             est_commit_mb=WORKSPACE_MB)
                 kv_on_device = True
@@ -173,8 +202,9 @@ def commit_plan(info: dict, ctx: int, *, budget_mb: float,
             if kv_codec_mb(info, ctx, codec) <= room:
                 chosen = codec
                 break
+        state_mb = float(info.get("kv_state_mb") or 0.0)
         plan.update(kv_placement="host", kv_codec=chosen,
-                    est_commit_mb=round(WORKSPACE_MB
+                    est_commit_mb=round(WORKSPACE_MB + state_mb
                                         + kv_codec_mb(info, ctx, chosen), 1))
     # 3. staged loading only if the budget explicitly absorbs it
     if budget_mb >= info["size_mb"] * 2 and room > info["size_mb"]:
@@ -195,16 +225,17 @@ def make_plan(info: dict, mem: dict, cpu: dict, *,
               overhead_mb: int = COMPUTE_OVERHEAD_MB) -> dict:
     """Build an adaptive llama.cpp configuration for the current RAM state."""
     usable_mb = max(0.0, (mem.get("available_mb", 0) - reserve_mb) * safety)
-    budget_for_kv_mb = usable_mb - info["size_mb"] - overhead_mb
-    if info["size_mb"] >= usable_mb:
+    weights_mb = info["size_mb"] * (MMAP_RESIDENT if mmap else 1.0)
+    budget_for_kv_mb = usable_mb - weights_mb - overhead_mb
+    if weights_mb >= usable_mb:
         raise MemoryError(
-            f"weights {info['size_mb']:.0f} MB alone exceed usable "
+            f"weights {weights_mb:.0f} MB alone exceed usable "
             f"{usable_mb:.0f} MB: context size cannot help"
         )
     if budget_for_kv_mb <= 0:
         raise MemoryError(
             f"buffers/overhead do not fit: {usable_mb:.0f} MB usable after "
-            f"{info['size_mb']:.0f} MB weights; context reduction will not help"
+            f"{weights_mb:.0f} MB weights; context reduction will not help"
         )
 
     model_ctx = info.get("context_length", 0) or 4096
@@ -262,8 +293,10 @@ def make_plan(info: dict, mem: dict, cpu: dict, *,
         "safety": safety,
         "reserve_mb": reserve_mb,
         "overhead_mb": overhead_mb,
-        "estimated_rss_mb": estimate_rss_mb(info, ctx, kv_dtype, overhead_mb),
+        "estimated_rss_mb": estimate_rss_mb(info, ctx, kv_dtype, overhead_mb,
+                                            mmap=mmap),
         "estimated_kv_mb": gguf.kv_mb(info, ctx, kv_dtype),
+        "estimated_kv_state_mb": round(info.get("kv_state_mb") or 0.0, 1),
         "ram_budget_mb": round(usable_mb, 1),
         "warnings": [] if ctx >= wanted else [
             f"context reduced {wanted} -> {ctx} to fit {usable_mb:.0f} MB budget"
@@ -286,7 +319,7 @@ def baseline_config(info: dict, *, threads: int = 4) -> dict:
         "flash_attn": False,
         "mmap": True,
         "estimated_rss_mb": estimate_rss_mb(
-            info, info.get("context_length", 4096), "f16"
+            info, info.get("context_length", 4096), "f16", mmap=True
         ),
         "warnings": [],
     }
