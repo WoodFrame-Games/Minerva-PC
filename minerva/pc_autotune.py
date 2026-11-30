@@ -138,7 +138,7 @@ def build_ladder(info: dict, cores: int, *, threads: int | None = None,
             plan = planner.vram_plan(info, max_ctx, "f16",
                                      vram_budget_mb=vram_budget_mb)
             for ctx in (max_ctx, max(128, max_ctx // 4)):
-                cand = Candidate(ctx, "f16", mmap=True,
+                cand = Candidate(ctx, plan["kv_codec"], mmap=True,
                                  batch=min(512, ctx),
                                  ubatch=min(128, max(32, ctx // 4)),
                                  threads=t, gpu=plan["n_gpu_layers"],

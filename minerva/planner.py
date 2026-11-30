@@ -61,6 +61,29 @@ def per_layer_mb(info: dict) -> float:
     return info["size_mb"] / max(1, info.get("layers") or 1)
 
 
+KV_CODEC_LADDER = ("f16", "q8_0", "k8v4", "q4_0")
+
+
+def kv_codec_mb(info: dict, ctx: int, codec: str) -> float:
+    """KV cache size in MB for a codec ('k8v4' = K q8_0, V q4_0)."""
+    if codec == "k8v4":
+        return kv_mb_mixed(info, ctx, "k8v4")
+    return gguf.kv_mb(info, ctx, codec)
+
+
+def fit_kv_codec(info: dict, ctx: int, room_mb: float) -> str:
+    """The most precise KV codec whose cache fits `room_mb`.
+
+    Measured on Qwen2.5-1.5B at ctx 262144 (model offloaded): f16 dies
+    (7.2GB cache > room), q8_0 fits at 3.6GB, k8v4 at 2.7GB, q4_0 at
+    1.8GB. Quality-first: take the first that fits.
+    """
+    for codec in KV_CODEC_LADDER:
+        if kv_codec_mb(info, ctx, codec) <= room_mb:
+            return codec
+    return "q4_0"  # the floor: the smallest cache we speak
+
+
 def vram_plan(info: dict, ctx: int, kv: str, *, vram_budget_mb: float,
               kv_offload: bool = True, reserve_mb: int = 1200) -> dict:
     """Fit the offload layer count and the KV placement to a VRAM budget.
@@ -79,28 +102,27 @@ def vram_plan(info: dict, ctx: int, kv: str, *, vram_budget_mb: float,
     used = sysinfo.gpu_used_mb() or 0.0
     room = max(0.0, min(vram_budget_mb, total - used) - reserve_mb)
     per_layer = per_layer_mb(info)
-    layers = int(room / per_layer) if per_layer else 0
-    kv_mb = 0.0
-    if kv_offload:
-        if kv == "k8v4":
-            kv_mb = kv_mb_mixed(info, ctx, "k8v4")
-        else:
-            kv_mb = gguf.kv_mb(info, ctx, kv)
-        if kv_mb > room - layers * per_layer and layers > 0:
-            kv_offload = False  # host KV before fewer layers
-        else:
-            room -= kv_mb
-            layers = int(room / per_layer) if per_layer else 0
+    # Joint fit, KV first: the cache is the context's price and belongs
+    # on the fastest memory; the layers take the remainder.
+    kv = fit_kv_codec(info, ctx, room)
+    kv_mb = kv_codec_mb(info, ctx, kv)
+    if kv_mb > room:
+        kv_offload = False  # even the floor cache does not fit beside the model
+        layers = int(room / per_layer) if per_layer else 0
+    else:
+        room -= kv_mb
+        layers = int(room / per_layer) if per_layer else 0
     if layers <= 0:
         kv_offload = False  # no room for anything: KV follows to the host
     return {
         "n_gpu_layers": max(0, layers),
         "kv_offload": kv_offload,
+        "kv_codec": kv if kv_offload else "q4_0",
         "est_vram_mb": round(max(0.0, layers * per_layer)
                               + (kv_mb if kv_offload else 0), 1),
         "budget_mb": vram_budget_mb,
         "reason": f"{max(0, layers)} layers x {per_layer:.0f}MB"
-                  + (" + KV" if kv_offload else " (KV on host)"),
+                  + (f" + KV {kv}" if kv_offload else " (KV on host)"),
     }
 
 
