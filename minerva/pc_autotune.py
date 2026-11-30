@@ -107,7 +107,8 @@ def cached_candidate(model: str) -> Candidate | None:
 
 def build_ladder(info: dict, cores: int, *, threads: int | None = None,
                  max_ctx: int = 2048, gpu: bool = False,
-                 vram_budget_mb: float | None = None) -> list[Candidate]:
+                 vram_budget_mb: float | None = None,
+                 commit_budget_mb: float | None = None) -> list[Candidate]:
     """Quality-first ladder: cheapest-RAM first, floor last.
 
     Order matters twice - it is both the search order (first success wins)
@@ -166,6 +167,33 @@ def build_ladder(info: dict, cores: int, *, threads: int | None = None,
                     ctx, kv, mmap=mmap, batch=min(512, ctx),
                     ubatch=min(128, max(32, ctx // 4)), threads=t,
                     gpu=gpu_layers, why=why))
+    if commit_budget_mb is not None:
+        # the commit plan first: mmap, device KV, host KV by codec fit,
+        # then the shrunk-context fallback of the same shape
+        vram_free = None
+        if gpu:
+            used = sysinfo.gpu_used_mb()
+            adapters = sysinfo.gpu_adapters_registry()
+            if used is not None and adapters:
+                vram_free = max(0.0, sum(a["dedicated_mb"]
+                                         for a in adapters) - used)
+        for ctx in (max_ctx, max(128, max_ctx // 4)):
+            plan = planner.commit_plan(info, ctx, budget_mb=commit_budget_mb,
+                                       vram_free_mb=vram_free)
+            kv = (plan["kv_codec"] if plan["kv_placement"] == "host"
+                  else "f16")
+            cand = Candidate(
+                ctx, kv, mmap=plan["load_mode"] == "mmap",
+                batch=min(512, ctx), ubatch=min(128, max(32, ctx // 4)),
+                threads=t, gpu=(planner.per_layer_mb(info) and
+                                (0 if plan["kv_placement"] == "host" else 999)),
+                why=f"commit {commit_budget_mb:.0f}MB ({plan['kv_placement']} "
+                    f"KV {plan['kv_codec']}, lm {plan['load_mode']}, "
+                    f"est {plan['est_commit_mb']:.0f}MB)")
+            cand.kv_offload = plan["kv_placement"] == "device"
+            cand.vram_budget = None
+            ladder.append(cand)
+        return ladder
     for ctx in (max_ctx, max_ctx // 2, max(128, max_ctx // 4)):
         for kv in ("f16", "k8v4", "q8_0"):
             ladder.append(Candidate(
@@ -225,7 +253,9 @@ def optimize(model: str, *, bin_path: str, prompt: str,
     has_gpu = bool(sysinfo.gpu_adapters_registry())
     ladder = build_ladder(info, cores, threads=threads, max_ctx=max_ctx,
                           gpu=has_gpu, vram_budget_mb=budget_mb
-                          if target == "vram" else None)
+                          if target == "vram" else None,
+                          commit_budget_mb=budget_mb
+                          if target == "commit" else None)
     cached = cached_candidate(model)
     if cached is not None:
         ladder.insert(0, cached)

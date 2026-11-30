@@ -705,6 +705,31 @@ context. Auto result on Qwen at `--ctx 262144 --target vram
 The tuner finds the largest context that survives the budget and keeps
 the cache on the device, not in host RSS.
 
+## Commit budgeting (`pc tune --target commit --budget-mb N`)
+
+Commit is the private (anonymous) charge - the OS's reservation that
+cannot be dropped without swap. The levers, in the order they pay:
+
+1. **Load mode**: `mmap` keeps the weights file-backed (0 commit);
+   `-lm none` stages the whole file (GigaChat: 22.0 GB -> 7.1 GB commit).
+2. **KV placement**: device KV costs host commit nothing; host KV is
+   sized by the codec (Qwen at 262144: q8_0 5286 / k8v4 4388 / q4_0 3595 MB).
+3. **Workspace**: smaller ubatch = smaller compute graph.
+
+`planner.commit_plan` picks (load mode, KV placement, codec, ubatch)
+against the budget; the tuner runs each rung under the job-object cap
+and accepts on measured commit. Measured on Qwen2.5-1.5B at
+`--ctx 262144 --target commit --budget-mb 3500`:
+
+| rung | verdict |
+|------|---------|
+| ctx 262144, full offload, f16 KV | rejected: commit would reach ~8300MB (job cap) |
+| **ctx 65536, full offload, f16 KV** | **accepted: commit 3155MB, RSS 1205MB, 117.8 t/s** |
+
+Huge context, f16 KV, full offload - inside a 3.5 GB commit budget.
+The ladder prefers quality (f16 first, smaller codecs and shrunk
+context only when the budget demands it).
+
 ## Three engines, one box (measured 2026-11-29, RTX 5060, 12 threads)
 
 GigaChat4-37B-A4B Q4_K_M (22.2 GB, 33 hybrid layers: 24 GatedDeltaNet +

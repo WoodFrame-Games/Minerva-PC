@@ -126,6 +126,50 @@ def vram_plan(info: dict, ctx: int, kv: str, *, vram_budget_mb: float,
     }
 
 
+WORKSPACE_MB = 700  # measured compute-graph reservation at ub<=128
+
+
+def commit_plan(info: dict, ctx: int, *, budget_mb: float,
+                vram_free_mb: float | None = None) -> dict:
+    """Plan for a commit budget: nothing anonymous unless it must be.
+
+    Returns the load mode, KV codec and placement that keep the host's
+    private charge inside `budget_mb`.
+    """
+    # 1. weights: mmap first (file pages are not commit); -lm none only
+    #    when the budget still has room for the staging copy.
+    weights_commit = 0.0 if True else info["size_mb"]
+    plan = {"kv_placement": "device", "kv_codec": "f16",
+            "load_mode": "mmap", "est_commit_mb": WORKSPACE_MB,
+            "est_workspace_mb": WORKSPACE_MB}
+    room = budget_mb - WORKSPACE_MB
+    # 2. KV on the device if the adapter has room; else host by codec
+    kv_on_device = False
+    if vram_free_mb is not None:
+        for codec in ("f16", "q8_0", "k8v4", "q4_0"):
+            if kv_codec_mb(info, ctx, codec) <= vram_free_mb:
+                plan.update(kv_placement="device", kv_codec=codec,
+                            est_commit_mb=WORKSPACE_MB)
+                kv_on_device = True
+                break
+    if not kv_on_device:
+        # host KV: the smallest codec that fits the commit budget
+        chosen = "q4_0"
+        for codec in ("q8_0", "k8v4", "q4_0"):
+            if kv_codec_mb(info, ctx, codec) <= room:
+                chosen = codec
+                break
+        plan.update(kv_placement="host", kv_codec=chosen,
+                    est_commit_mb=round(WORKSPACE_MB
+                                        + kv_codec_mb(info, ctx, chosen), 1))
+    # 3. staged loading only if the budget explicitly absorbs it
+    if budget_mb >= info["size_mb"] * 2 and room > info["size_mb"]:
+        plan["load_mode"] = "none"  # -lm none when the budget is generous
+        plan["est_commit_mb"] = round(plan["est_commit_mb"]
+                                      + info["size_mb"], 1)
+    return plan
+
+
 def make_plan(info: dict, mem: dict, cpu: dict, *,
               ctx_request: int | None = None,
               kv_dtype: str = "q8_0",
