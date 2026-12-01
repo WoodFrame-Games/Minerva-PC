@@ -133,11 +133,12 @@ class MoePlanTests(unittest.TestCase):
         self.assertTrue(ladder[0].mmap)
 
     def test_moe_rung_count_follows_vram(self):
-        ladder = pc_autotune.build_ladder(self.info, 16, gpu=True,
-                                          max_ctx=2048)
-        ncpu = {c.cpu_moe for c in ladder if c.cpu_moe}
+        # deterministic: the room is given, not read from the live card
+        rungs = pc_autotune._moe_candidates(self.info, 2048, 8, 5000)
+        ncpu = {c.cpu_moe for c in rungs if c.cpu_moe}
         self.assertIn(40, ncpu)          # -cmoe floor
         self.assertTrue(all(0 <= n <= 40 for n in ncpu))
+        self.assertTrue(any(n < 40 for n in ncpu))  # a tighter split too
 
     def test_flags_translate_moe_placement(self):
         base = {"model": "m.gguf", "ctx": 2048, "threads": 4,

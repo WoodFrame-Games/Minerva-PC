@@ -134,23 +134,26 @@ def cached_candidate(model: str) -> Candidate | None:
 
 
 def _moe_candidates(info: dict, max_ctx: int, threads: int,
-                    free_vram: float | None) -> list[Candidate]:
+                    room_mb: float | None) -> list[Candidate]:
     """Expert-offload rungs for a MoE file (-ncmoe), ordered by VRAM room.
 
-    The GGUF's tensor names give the split: expert tensors are ~86% of a
-    35B-A3B file, dense/attention the rest. Dense goes to the device
-    whole (it is small), experts fill whatever VRAM remains, layer by
-    layer, and the rest stay in host RAM behind mmap.
+    The GGUF's tensor names give the split: expert tensors are ~93% of a
+    GigaChat4 file and ~86% of a 35B-A3B file, dense/attention the rest.
+    Dense goes to the device whole (it is small), experts fill whatever
+    VRAM remains, layer by layer, and the rest stay in host RAM behind
+    mmap.
+
+    `room_mb` is the RAW free VRAM; the helper reserves the compute
+    buffer (1200 MB) and the dense tensors itself.
     """
     layers = int(info.get("layers") or 0)
     expert_mb = info.get("expert_per_layer_mb") or 0.0
     dense_mb = info.get("dense_per_layer_mb") or 0.0
     if not (info.get("expert_count") and layers and expert_mb > 0):
         return []
-    room = free_vram if free_vram is not None else 0.0
+    room = room_mb if room_mb is not None else 0.0
     if room <= 0:
         return []
-    # one compute-graph reserve, then dense, then as many expert layers
     spare = max(0.0, room - 1200.0 - dense_mb * layers)
     fit = int(spare / expert_mb)
     fit = max(0, min(layers, fit))
@@ -186,11 +189,13 @@ def build_ladder(info: dict, cores: int, *, threads: int | None = None,
         # a user-forced -ngl 999 over budget), so the GPU branch spans
         # full, fitted and zero offload instead of a fixed 999.
         free_vram = None
+        raw_vram = None
         used = sysinfo.gpu_used_mb()
         adapters = sysinfo.gpu_adapters_registry()
         if used is not None and adapters:
-            free_vram = max(0.0, sum(a["dedicated_mb"] for a in adapters)
-                            - used - 1200)
+            raw_vram = max(0.0, sum(a["dedicated_mb"] for a in adapters)
+                           - used)
+            free_vram = max(0.0, raw_vram - 1200)
         layers_fit = None
         if info.get("layers") and free_vram:
             layers_fit = int(free_vram / (info["size_mb"]
@@ -247,7 +252,7 @@ def build_ladder(info: dict, cores: int, *, threads: int | None = None,
         # Measured, Qwen3.6-35B-A3B ctx 4096: -ngl 18 -> 16.9 t/s at
         # 8443 MB RSS / 4994 MB VRAM; -ngl 99 -ncmoe 30 -> 24.6 t/s at
         # 6334 MB RSS / 4136 MB VRAM.
-        moe = _moe_candidates(info, max_ctx, t, free_vram)
+        moe = _moe_candidates(info, max_ctx, t, raw_vram)
         if moe:
             ladder[0:0] = moe
     if commit_budget_mb is not None:

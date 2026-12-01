@@ -9,8 +9,8 @@ import sys
 import time
 from pathlib import Path
 
-from . import (__version__, config, experiments, gguf, pc_autotune, planner,
-               probe as device, runner, store)
+from . import (__version__, config, ctx_plan, experiments, gguf, pc_autotune,
+               planner, probe as device, runner, store, sysinfo)
 
 DEFAULT_MODEL = str(config.MODELS_DIR / "qwen2.5-1.5b-instruct-Q4_K_M.gguf")
 
@@ -98,6 +98,22 @@ def build_parser() -> argparse.ArgumentParser:
     ctx.add_argument("--role", choices=["user", "assistant"], default="user")
 
     sub.add_parser("share", help="create a sanitized measurements report")
+
+    cf = sub.add_parser("ctxfit",
+                         help="fit a long-context plan (ctx, KV codec, "
+                              "placement) to the measured VRAM/RAM budget")
+    cf.add_argument("model", nargs="?", default=DEFAULT_MODEL)
+    cf.add_argument("--vram-budget-mb", type=float, default=None,
+                    help="VRAM the KV cache may use; default = free VRAM "
+                         "minus the model's own buffers")
+    cf.add_argument("--ctx", type=int, default=None,
+                    help="wanted context; default = the model's own ceiling")
+    cf.add_argument("--prefer", choices=["context", "quality"],
+                    default="context")
+    cf.add_argument("--bin", default=None,
+                    help="llama-cli path, for the geometry probe")
+    cf.add_argument("--host-kv", action="store_true",
+                    help="put the cache in host RAM instead of VRAM")
 
     pc = sub.add_parser("pc", help="PC auto-tuning under a hard memory bound")
     pc.add_argument("mode", choices=["tune", "scan", "run"])
@@ -225,6 +241,43 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         info["kv_table"] = planner.kv_cache_table(info)
         _dump(info)
+        return 0
+
+    if cmd == "ctxfit":
+        try:
+            info = gguf.analyze(args.model)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[error] модель недоступна: {exc}", file=sys.stderr)
+            return 2
+        bin_path = args.bin or device.llama_bin("llama-cli")
+        geometry = None
+        if bin_path and Path(bin_path).exists():
+            geometry = gguf.probe_kv_geometry(args.model, bin_path)
+            if geometry:
+                gguf.apply_kv_geometry(info, geometry)
+        total_vram = sum(a["dedicated_mb"]
+                         for a in sysinfo.gpu_adapters_registry())
+        used_vram = sysinfo.gpu_used_mb() or 0.0
+        # the model's own VRAM bill: dense + the experts that fit
+        dense_mb = info.get("dense_per_layer_mb", 0.0) * info.get("layers", 0)
+        model_vram = dense_mb + 1200.0
+        free = max(0.0, total_vram - used_vram)
+        budget = args.vram_budget_mb
+        if budget is None:
+            budget = max(0.0, free - model_vram) if not args.host_kv \
+                else max(0.0, free - model_vram)
+        plan = ctx_plan.plan_context(
+            info, free_vram_mb=free,
+            model_ctx=args.ctx or info.get("context_length"),
+            want_ctx=args.ctx, prefer=args.prefer)
+        plan.update({
+            "model": args.model,
+            "placement": "host" if args.host_kv else "device",
+            "vram_free_mb": round(free, 1),
+            "model_vram_mb": round(model_vram, 1),
+            "kv_geometry": geometry,
+        })
+        _dump(plan)
         return 0
 
     if cmd == "plan":
