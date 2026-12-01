@@ -52,6 +52,14 @@ class Sampler(threading.Thread):
         super().join(timeout)
 
 
+def _prompt_file(text: str) -> str:
+    """Windows caps a command line at 32k chars; long prompts go via -f."""
+    import tempfile
+    path = Path(tempfile.gettempdir()) / f"minerva_prompt_{len(text)}.txt"
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -60,17 +68,28 @@ def main() -> int:
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--timeout", type=int, default=1800)
-    ap.add_argument("--long", action="store_true",
-                    help="~1460-token prompt: touches a wide expert set")
+    ap.add_argument("--long", type=int, default=0,
+                    help="repeat the context block N times (120 ~= 1460 "
+                         "tokens, 900 ~= 11k): touches a wide expert set")
+    ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--threads-batch", type=int, default=0,
+                    help="default: same as --threads")
+    ap.add_argument("--batch", type=int, default=512)
+    ap.add_argument("--ubatch", type=int, default=128)
     a = ap.parse_args()
 
     prompt = PROMPT
     if a.long:
         prompt = ("You are a coding assistant. Here is the repository "
-                  "context. " * 120) + PROMPT
+                  "context. " * a.long) + PROMPT
 
-    cmd = [BIN, "-m", a.model, "-p", prompt, "-n", str(a.n),
-           "-c", str(a.ctx), "-t", "8", "-tb", "8", "-fa", "on",
+    cmd = [BIN, "-m", a.model] + (
+        ["-p", prompt] if len(prompt) < 4000 else ["-f", _prompt_file(prompt)]) + [
+        "-n", str(a.n),
+           "-c", str(a.ctx), "-t", str(a.threads),
+           "-tb", str(a.threads_batch or a.threads),
+           "-b", str(a.batch), "-ub", str(a.ubatch),
+           "-fa", "on",
            "--no-warmup", "--temp", "0", "-s", "42", "-st"] + a.extra.split()
 
     t0 = time.monotonic()
@@ -91,6 +110,7 @@ def main() -> int:
     kv = KV.search(clean)
     print(f"{a.tag:>12}: rc={proc.returncode} rss={s.rss:>7.0f} "
           f"commit={s.commit:>7.0f} vram={s.vram:>6.0f} "
+          f"prompt={ts.group(1) if ts else '-':>7} "
           f"gen={ts.group(2) if ts else '-':>6} "
           f"kv={kv.group(1) if kv else '-':>7} wall={time.monotonic()-t0:>5.0f}s "
           f"| {a.extra}", flush=True)
