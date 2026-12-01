@@ -580,16 +580,20 @@ def gpu_nvml_memory() -> list[dict]:
     return gpu_adapters_registry()
 
 
-def trim_working_set(pid: int, max_bytes: int) -> bool:
+def trim_working_set(pid: int, max_bytes: int,
+                     floor_bytes: int | None = None) -> bool:
     """Trim a live process's resident set to a hard maximum (Windows).
 
-    SetProcessWorkingSetSizeEx with min == max: the memory manager drops
-    the pages above the ceiling (clean file pages first - the mmap'd
-    weights already on the GPU) and keeps the rest resident. Passing a
-    tiny minimum instead would let the OS evict the whole working set:
-    measured on the GigaChat4 server, that left RSS at 118 MB and the
-    next request re-faulted 16 GB of expert pages - TTFT 51.7 s and
-    decode 5.4 t/s against 28.6 s / 15.0 t/s with the pages kept.
+    SetProcessWorkingSetSizeEx(min, max): the memory manager evicts the
+    pages above the ceiling (clean file pages first - the mmap'd weights
+    already on the GPU) and may reclaim down to the floor.
+
+    The floor matters. With min == max the working set is pinned: the
+    process holds its pages against any memory pressure, and on a 32 GB
+    box a pinned 16 GB server plus a 22 GB model load froze the machine
+    (measured 2026-12-01). The floor is a quarter of the ceiling - a warm
+    core of the hot pages, the rest reclaimable under pressure.
+
     Returns True when the call was accepted.
     """
     if not IS_WINDOWS or max_bytes <= 0:
@@ -602,13 +606,12 @@ def trim_working_set(pid: int, max_bytes: int) -> bool:
     if not handle:
         return False
     try:
-        # min == max pins the working set at the ceiling: the OS evicts
-        # down to it and never below. min must not exceed max or the call
-        # is INVALID_PARAMETER; the hard max must be ENABLED
-        # (QUOTA_LIMITS_HARDWS_MAX_ENABLE = 0x8)
+        # min must not exceed max or the call is INVALID_PARAMETER; the
+        # hard max must be ENABLED (QUOTA_LIMITS_HARDWS_MAX_ENABLE = 0x8)
+        floor = max_bytes // 4 if floor_bytes is None else int(floor_bytes)
+        floor = max(64 * 1024, min(floor, max_bytes))
         ok = k32.SetProcessWorkingSetSizeEx(
-            handle, ctypes.c_size_t(max_bytes), ctypes.c_size_t(max_bytes),
-            0x8)
+            handle, ctypes.c_size_t(floor), ctypes.c_size_t(max_bytes), 0x8)
         return bool(ok)
     finally:
         k32.CloseHandle(handle)

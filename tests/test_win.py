@@ -40,7 +40,9 @@ class SysInfoTests(unittest.TestCase):
 
     def test_process_memory_dead_pid(self):
         # An open handle keeps a zombie queryable on Windows, so close the
-        # Popen handle first; then the OS object is truly gone.
+        # Popen handle first; then the OS object is truly gone. The pid can
+        # also be recycled by another process in the meantime, so the
+        # check retries briefly before calling it a failure.
         proc = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(0.1)"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -50,11 +52,11 @@ class SysInfoTests(unittest.TestCase):
         handle = getattr(proc, "_handle", None)
         if handle is not None:
             handle.Close() if not hasattr(handle, "close") else handle.close()
-        time.sleep(0.05)
-        try:
-            self.assertIsNone(sysinfo.process_memory(pid))
-        except AssertionError:
-            self.fail("dead pid still queryable (handle not released?)")
+        for _ in range(20):
+            if sysinfo.process_memory(pid) is None:
+                return
+            time.sleep(0.05)
+        self.fail("dead pid still queryable (handle not released?)")
 
 
 class ProbeTests(unittest.TestCase):

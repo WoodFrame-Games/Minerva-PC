@@ -22,7 +22,11 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timezone
 
-from . import gguf, planner, probe as device, quality, runner, store, sysinfo
+from . import (ctx_plan, gguf, planner, probe as device, quality, runner,
+               store, sysinfo)
+
+# RAM kept free for the desktop and everything else while a rung runs.
+HOST_GUARD_MB = 4096
 
 
 class Candidate:
@@ -69,12 +73,41 @@ class Candidate:
             float(info.get("kv_state_mb") or 0.0)
         return round(weights + kv_mb + state + planner.HOST_COMPUTE_MB, 1)
 
+    def vram_request_mb(self, info: dict) -> float:
+        """What this rung asks the card for, before the card says no.
+
+        The spill detector compares this with the free VRAM: a rung that
+        asks for more than the card has and then decodes at a fraction of
+        the best speed is the one that silently fell back to shared
+        memory (measured: 512k q8_0 with 30 expert layers on the host -
+        it loads, and decodes at 1.8 t/s instead of 10.1).
+        """
+        layers = int(info.get("layers") or 0)
+        compute = 1200.0
+        if self.cpu_moe:
+            dense = (info.get("dense_per_layer_mb") or 0.0) * layers
+            expert = info.get("expert_per_layer_mb") or 0.0
+            gpu_experts = max(0, layers - self.cpu_moe)
+            model_vram = dense + gpu_experts * expert
+        elif self.gpu:
+            model_vram = info["size_mb"] * min(self.gpu, layers) / max(1, layers)
+        else:
+            model_vram = 0.0
+        kv = 0.0
+        if getattr(self, "kv_offload", None) is not False:
+            kv = (planner.kv_codec_mb(info, self.ctx, self.kv)
+                  + float(info.get("kv_state_mb") or 0.0))
+        return round(model_vram + kv + compute, 1)
+
     def config(self, info: dict) -> dict:
+        kv_k, kv_v = planner.kv_split_mode(self.kv)
         cfg = {
             "engine": "MINERVA",
             "model": info["path"],
             "quant": info["quant"],
             "kv_dtype": self.kv,
+            "kv_dtype_k": kv_k,
+            "kv_dtype_v": kv_v,
             "ctx": self.ctx,
             "threads": self.threads,
             "threads_batch": self.threads,
@@ -169,6 +202,60 @@ def _moe_candidates(info: dict, max_ctx: int, threads: int,
                 gpu=layers, cpu_moe=n_cpu,
                 why=f"moe split: experts of {n_cpu}/{layers} layers on host"))
     return rungs
+
+
+def ctx_candidates(info: dict, *, free_vram_mb: float, threads: int,
+                   contexts: tuple[int, ...] = (32768, 65536, 131072, 262144,
+                                                524288, 1048576),
+                   prefer: str = "context") -> list[Candidate]:
+    """Context-ladder rungs: the biggest context that fits, then smaller.
+
+    Each rung is co-solved with the expert split (ctx_plan.plan_context):
+    the cache and the experts compete for the same card, so a bigger
+    context can mean fewer expert layers on the device. The batch shrinks
+    with the context for the same reason - the prefill workspace lives in
+    VRAM too (measured: 256k needs ub <= 256, 1M needs ub <= 128).
+    """
+    rows = []
+    layers = int(info.get("layers") or 0)
+    for want in contexts:
+        plan = ctx_plan.plan_context(
+            info, free_vram_mb=free_vram_mb,
+            model_ctx=info.get("context_length"), want_ctx=want,
+            prefer=prefer)
+        if not plan or plan["ctx"] <= 0:
+            continue
+        ctx = plan["ctx"]
+        if ctx > (info.get("context_length") or ctx):
+            continue
+        ubatch = (2048 if ctx <= 65536 else 1024 if ctx <= 131072
+                  else 512 if ctx <= 262144 else 256 if ctx <= 524288 else 128)
+        batch = min(4096, ubatch * 4)
+        cand = Candidate(
+            ctx, plan["codec"], mmap=True, batch=batch, ubatch=ubatch,
+            threads=threads, gpu=layers, cpu_moe=plan["cpu_moe"],
+            why=(f"ctx ladder {ctx} ({plan['codec']}, "
+                 f"{plan['expert_layers_gpu']}/{layers} expert layers on GPU, "
+                 f"KV {plan['cache_mb']:.0f}MB)"))
+        cand.kv_offload = True
+        rows.append(cand)
+    rows.sort(key=lambda c: c.ctx, reverse=True)
+    return rows
+
+
+def host_guard(pred_mb: float, avail_mb: float) -> tuple[bool, str]:
+    """May this rung run on the host right now?
+
+    A rung that does not fit the RAM this box has right now is skipped,
+    not attempted: attempting it thrashes the whole machine - on
+    2026-12-01 a 1M-context GigaChat4 rung (22 GB file) ran while the
+    serve path held 16 GB and the box froze.
+    """
+    need = pred_mb + HOST_GUARD_MB
+    if need >= avail_mb:
+        return False, (f"host RAM: needs ~{need:.0f}MB, "
+                       f"{avail_mb:.0f}MB free")
+    return True, ""
 
 
 def build_ladder(info: dict, cores: int, *, threads: int | None = None,
@@ -325,6 +412,9 @@ def optimize(model: str, *, bin_path: str, prompt: str,
              kv_probe: bool = True,
              speed_slack: float = 0.05,
              repeat_accept: bool = True,
+             ctx_ladder: bool = False,
+             ctx_max: int | None = None,
+             ctx_prefer: str = "context",
              verbose: bool = True) -> dict:
     """Select the cheapest config that answers within the budget.
 
@@ -360,11 +450,30 @@ def optimize(model: str, *, bin_path: str, prompt: str,
     cap = budget_mb or max(0, int((avail - reserve_mb)
                                   * planner.DEFAULT_SAFETY))
     has_gpu = bool(sysinfo.gpu_adapters_registry())
+    free_vram = 0.0
+    if has_gpu:
+        used = sysinfo.gpu_used_mb() or 0.0
+        free_vram = max(0.0, sum(a["dedicated_mb"]
+                                  for a in sysinfo.gpu_adapters_registry())
+                        - used)
     ladder = build_ladder(info, cores, threads=threads, max_ctx=max_ctx,
                           gpu=has_gpu, vram_budget_mb=budget_mb
                           if target == "vram" else None,
                           commit_budget_mb=budget_mb
                           if target == "commit" else None)
+    if ctx_ladder and has_gpu:
+        # Phase C: grow the context, biggest first, each rung co-solved
+        # with the expert split and the batch (they share one VRAM pool).
+        contexts = tuple(c for c in (32768, 65536, 131072, 262144, 524288,
+                                     1048576)
+                         if not ctx_max or c <= ctx_max)
+        grown = ctx_candidates(info, free_vram_mb=free_vram,
+                               threads=threads or max(2, min(cores - 2, 8)),
+                               contexts=contexts, prefer=ctx_prefer)
+        ladder = grown + ladder
+        if verbose:
+            print(f"[pc] ctx ladder: {len(grown)} rungs, biggest "
+                  f"{grown[0].ctx if grown else 0}", file=sys.stderr)
     cached = cached_candidate(model)
     if cached is not None:
         ladder.insert(0, cached)
@@ -391,6 +500,24 @@ def optimize(model: str, *, bin_path: str, prompt: str,
         pred = cand.predicted_rss(info)
         if floor_predicted is None:
             floor_predicted = pred
+        # Host guard: a rung that cannot fit the RAM this box has right now
+        # is skipped, not attempted. Attempting it thrashes the whole
+        # machine - on 2026-12-01 a 1M-context GigaChat4 rung (22 GB file)
+        # ran while the serve path held 16 GB and the box froze.
+        need_mb = pred + HOST_GUARD_MB
+        avail_now = sysinfo.memory_mb()["available_mb"]
+        allowed, why = host_guard(pred, avail_now)
+        if not allowed:
+            attempts.append({
+                "label": cand.label(), "predicted_mb": round(pred, 1),
+                "ok": False, "fits": False, "skipped": True,
+                "reason": why,
+                "ctx": cand.ctx, "kv": cand.kv, "mmap": cand.mmap,
+                "gpu_layers": cand.gpu, "cpu_moe": cand.cpu_moe,
+            })
+            if verbose:
+                print(f"[pc] skip {cand.label()} - {why}", file=sys.stderr)
+            continue
         if verbose:
             print(f"[pc] try {cand.label()} pred~{pred:.0f}MB "
                   f"cap={cap}MB", file=sys.stderr)
@@ -422,6 +549,8 @@ def optimize(model: str, *, bin_path: str, prompt: str,
             "cpu_moe": cand.cpu_moe,
             "batch": cand.batch, "ubatch": cand.ubatch,
             "threads": cand.threads,
+            "vram_request_mb": cand.vram_request_mb(info),
+            "vram_free_mb": round(free_vram, 1) if free_vram else None,
         }
         attempts.append(rec)
         # Accept the first rung that answers AND respects the budget;
@@ -431,7 +560,6 @@ def optimize(model: str, *, bin_path: str, prompt: str,
         # rest of the ladder is a downhill walk. (25 candidates on the
         # 35B, ~10 of them expensive runs.)
         if fits and score in (1, None):
-            rec["accepted"] = True
             # The first rung pays the page-in of the weights; the engine's
             # own t/s does not, so a cold first rung loses against warm
             # later ones by 2x on an 11 GB MoE (10.1 vs 22.3 t/s measured).
@@ -452,13 +580,34 @@ def optimize(model: str, *, bin_path: str, prompt: str,
                                        again.get(key) or 0.0)
                     peak = max(peak, _peak(again))
                     rec["target_peak_mb"] = round(peak, 1)
+            speed = rec.get("gen_tps") or 0.0
+            # Spill detector (Phase B): a rung that asks the card for more
+            # than it has, and then decodes at a fraction of the best
+            # speed, is the one that silently fell back to shared memory.
+            # nvidia-smi cannot see it - both states read ~3800MB - so the
+            # speed is the evidence (measured: 512k q8_0 with 30 expert
+            # layers on the host loads and decodes at 1.8 t/s instead of
+            # 10.1).
+            if (speed and best_speed and cand.gpu and free_vram
+                    and rec["vram_request_mb"] > free_vram
+                    and speed < best_speed * 0.6):
+                rec["spill"] = True
+                rec["accepted"] = False
+                rec["reject_reason"] = (
+                    f"VRAM spill: asked {rec['vram_request_mb']:.0f}MB of a "
+                    f"{free_vram:.0f}MB card, decode {speed:.1f} t/s vs best "
+                    f"{best_speed:.1f} t/s")
+                if verbose:
+                    print(f"[pc] reject: {rec['reject_reason']}",
+                          file=sys.stderr)
+                continue
+            rec["accepted"] = True
             if verbose:
                 print(f"[pc] ACCEPT {cand.label()} "
                       f"target({target})={peak:.0f}MB "
                       f"gen={rec.get('gen_tps')}t/s", file=sys.stderr)
             if prefer != "speed":
                 break
-            speed = rec.get("gen_tps") or 0.0
             if speed:
                 best_speed = max(best_speed, speed)
                 accepted_count += 1
@@ -503,6 +652,8 @@ def optimize(model: str, *, bin_path: str, prompt: str,
         "cap_mb": cap, "budget_source": "flag" if budget_mb else "probe",
         "target": target,
         "speed_slack": speed_slack,
+        "vram_free_mb": round(free_vram, 1) if free_vram else None,
+        "ctx_ladder": ctx_ladder,
         "kv_geometry": {k: info[k] for k in (
             "kv_layers", "kv_measured_at_ctx", "kv_per_token_f16",
             "kv_state_mb", "kv_k_only", "expert_share",

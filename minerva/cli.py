@@ -142,6 +142,14 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--speed-slack", type=float, default=0.05,
                     help="--prefer speed: stop once a rung is this far "
                          "behind the best accepted speed")
+    pc.add_argument("--ctx-ladder", action="store_true",
+                    help="grow the context: try 32k...1M rungs, biggest "
+                         "first, each co-solved with the expert split")
+    pc.add_argument("--ctx-max", type=int, default=None,
+                    help="cap for --ctx-ladder")
+    pc.add_argument("--ctx-prefer", choices=["context", "quality"],
+                    default="context",
+                    help="--ctx-ladder: biggest context, or finest codec")
 
     v = sub.add_parser("validate", help="MINERVA 2.0 validation suite")
     v.add_argument("mode", choices=["samectx", "models", "quality",
@@ -361,6 +369,8 @@ def main(argv: list[str] | None = None) -> int:
             max_ctx=args.ctx, n_predict=args.n, target=args.target,
             ws_cap_mb=args.ws_cap, prefer=args.prefer,
             speed_slack=args.speed_slack,
+            ctx_ladder=args.ctx_ladder, ctx_max=args.ctx_max,
+            ctx_prefer=args.ctx_prefer,
         )
         if result["accepted"]:
             a = result["accepted"]
