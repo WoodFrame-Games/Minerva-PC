@@ -55,13 +55,14 @@ class Candidate:
         - `-ngl N`: the offloaded layers leave the host.
         """
         fraction = planner.MMAP_RESIDENT if self.mmap else 1.0
+        base_mb = float(info.get("resident_mb") or info["size_mb"])
         share = 1.0
         if self.cpu_moe:
             share = info.get("expert_share") or 1.0
         elif self.gpu:
             layers = max(1, int(info.get("layers") or 1))
             share = max(0.0, 1.0 - min(layers, self.gpu) / layers)
-        return info["size_mb"] * share * fraction
+        return base_mb * share * fraction
 
     def predicted_rss(self, info: dict) -> float:
         weights = self.predicted_host_mb(info)
