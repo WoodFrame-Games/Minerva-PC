@@ -21,6 +21,7 @@ import json
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -92,8 +93,12 @@ def run(tag: str, ctx: int, checkpoints: int, tokens: int, code: str) -> dict:
             "content", "")
         timings = obj.get("timings", {})
         err = ""
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")[:300]
+        answer, timings = "", {}
+        err = f"HTTP {exc.code}: {body}"
     except Exception as exc:
-        answer, timings, err = "", {}, str(exc)[:120]
+        answer, timings, err = "", {}, str(exc)[:200]
     wall = time.monotonic() - t1
     after = sysinfo.process_memory(proc.pid) or {}
     try:
