@@ -95,6 +95,7 @@ def analyze(path: str | Path) -> dict:
 
         param_count = 0
         expert_params = 0
+        lazy_params = 0
         tensor_types: dict[str, int] = {}
         for _ in range(tensor_count):
             name = r.string()  # tensor name
@@ -112,6 +113,13 @@ def analyze(path: str | Path) -> dict:
             # split is applied to bytes, not params, by the caller)
             if "_exps" in name or "expert" in name:
                 expert_params += product
+            # per-layer n-gram / engram tables are read on demand by
+            # llama.cpp's --lazy-mode: they cost disk, not RAM, so they
+            # must not be charged to the dense per-layer budget (Qwen4's
+            # table is 14.1 GB of a 36 GB file)
+            elif ("per_layer_token_embd" in name or "engram" in name
+                  or "ple_" in name):
+                lazy_params += product
             tensor_types[str(ttype)] = tensor_types.get(str(ttype), 0) + 1
 
     arch = str(kv.get("general.architecture", "unknown"))
@@ -148,6 +156,11 @@ def analyze(path: str | Path) -> dict:
     kv_layers = max(1, min(layers or 1, kv_layers))
 
     expert_share = round(expert_params / param_count, 4) if param_count else 0.0
+    lazy_share = round(lazy_params / param_count, 4) if param_count else 0.0
+    # the weights that a memory plan has to place: the file minus the
+    # tables the engine streams from disk
+    resident_mb = round(size_mb * (1.0 - lazy_share), 1)
+    dense_share = max(0.0, 1.0 - expert_share - lazy_share)
     return {
         "path": str(path),
         "size_mb": size_mb,
@@ -159,8 +172,12 @@ def analyze(path: str | Path) -> dict:
         "params_b": round(param_count / 1e9, 3),
         "expert_count": int(kv.get(p + "expert_count", 0) or 0),
         "expert_params": expert_params,
+        "lazy_params": lazy_params,
         "expert_share": expert_share,
-        "dense_per_layer_mb": round(size_mb * (1.0 - expert_share)
+        "lazy_share": lazy_share,
+        "resident_mb": resident_mb,
+        "lazy_mb": round(size_mb * lazy_share, 1),
+        "dense_per_layer_mb": round(size_mb * dense_share
                                     / max(1, layers), 1),
         "expert_per_layer_mb": round(size_mb * expert_share
                                      / max(1, layers), 1),
