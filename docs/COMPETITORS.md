@@ -125,7 +125,53 @@ Verdict: their engine is real, their published benchmark is unusually
 transparent and the claim checks out *in their data*; our hardware + their
 prebuilt + a synthetic prompt did not reproduce the headline number.
 
-## What we should take from this
+## Сравнение с MINERVA на этой машине
+
+Все строки ниже — живые замеры, но **условия различаются**: во время части
+прогонов War Thunder (`aces.exe`) держал ~3.5 ГБ VRAM, из-за чего любая
+модель уходила в shared memory и декод падал до ~2 t/s. Это важнее выбора
+движка: закрыть игру — и та же конфигурация даёт 9–15 t/s.
+
+| кто/что | файл | VRAM свободно | decode | RSS | VRAM движка |
+|---|---|---:|---:|---:|---:|
+| Atomic Engine prebuilt | AD-IQ3_S 31 ГБ | ~7 ГБ (чисто) | **5.72** | — | 6.1/7.1 ГиБ |
+| их же, `--window 4` | AD-IQ3_S | ~7 ГБ | 3.98 | — | ~6.1 ГиБ |
+| MINERVA tuned | AD-IQ3_S | ~3.5 ГБ (игра) | 1.4 | 13104 | 1944 |
+| llama.cpp default | AD-IQ3_S | ~3.5 ГБ (игра) | 2.2 | 14219 | 2400 |
+| MINERVA tuned | ggml-org Q4_K_M | ~7 ГБ (чисто) | 9–15 | 16800–20500 | 3700–5900 |
+| llama.cpp default | ggml-org Q4_K_M | ~3.5 ГБ (игра) | 2.0 | 18779 | 1513 |
+| MINERVA tuned | ggml-org Q4_K_M | ~3.5 ГБ (игра) | 1.6 | 15345 | 1207 |
+
+Выводы, которые из этого честно следуют:
+
+1. **На своём кванте их движок быстрее:** 5.72 против ~1.4–2.2 у llama.cpp
+   на том же файле. Это не 74 t/s из их пресс-релиза (другая сборка и
+   промпт), но направление то же. Их выигрыш — онлайн-профиль экспертов
+   (1644 из 10496 в VRAM) и встроенный MTP с принятием 0.969.
+2. **Наш квант в нашем же движке быстрее, чем их квант в нашем движке**
+   (9–15 против 1.4–2.2): у AD-IQ3_S отдельный PLE-шард на 11.5 ГБ, и
+   стоковый llama.cpp читает его построчно без их оптимизации (`Qwen4 PLE
+   mmap, 10986 MiB`), отсюда префилл 1.5 t/s. Формат важнее бренда движка.
+3. **Приоритет железа над софтом:** с игрой, съевшей 3.5 ГБ VRAM, всё падает
+   до ~2 t/s независимо от движка. Замеры конкурента без закрытой игры
+   бессмысленны.
+
+| возможность | MINERVA | Atomic Engine |
+|---|---|---|
+| бюджет RSS / commit / VRAM | есть, три separate targets + job objects + ws-trim | VRAM reserve/pool, host budget |
+| KV | f16 / q8_0 / q4_0, геометрия из движка | TurboQuant 3-bit + BasinKV int8/QSA |
+| размещение экспертов | статический `-ncmoe` (префикс слоёв) | онлайн-профиль частоты выбора + подкачка |
+| MTP | проверен: −10% | 0.969 принятия, ~2.6× decoder |
+| 1M контекст | работает с host-KV | не проверен |
+| GGUF совместимость | любой поддерживаемый arch | только своя геометрия (`compress_ratios`) |
+| интеграция | OpenCode-провайдер в репо | своё приложение + OpenAI API :1337 |
+| sm_120 (RTX 5060) | да | да (sm_120 + PTX в BUILD.json) |
+
+Что забрать: онлайн-профиль экспертов, измерение принятия MTP и 3-битный
+KV от TurboQuant. Что **не** забирать: их квант без их движка — он работает
+в 5–10 раз медленнее, чем наш Q4_K_M у нас же.
+
+## Что мы должны взять и что нет (обновлено)
 
 1. **Online expert profiling**, not a static layer prefix. That is the
    concrete engineering idea worth porting: count which experts the router

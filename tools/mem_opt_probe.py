@@ -74,11 +74,12 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--threads-batch", type=int, default=0,
                     help="default: same as --threads")
+    ap.add_argument("--prompt", default=PROMPT)
     ap.add_argument("--batch", type=int, default=512)
     ap.add_argument("--ubatch", type=int, default=128)
     a = ap.parse_args()
 
-    prompt = PROMPT
+    prompt = a.prompt
     if a.long:
         prompt = ("You are a coding assistant. Here is the repository "
                   "context. " * a.long) + PROMPT
