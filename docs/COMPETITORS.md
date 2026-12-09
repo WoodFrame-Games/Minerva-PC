@@ -1,0 +1,113 @@
+# Competitor check: atomic.chat / Atomic Engine (Dec 2026)
+
+Source of the claim: [post](https://x.com/atomic_chat_hq/status/2130041532032102627)
+*«Run Qwen 4 35B up to 3x faster on 8 GB VRAM ... Experts Qwen picks most stay
+on GPU instead of RAM. On RTX 4060 Ti the model runs at 74 tok/s vs 28 tok/s
+via llama.cpp with no accuracy loss»*.
+
+Verified against their own published data, not the marketing text.
+
+## Who they are
+
+| | |
+|---|---|
+| repos | `AtomicBot-ai/Atomic-Chat` (Tauri desktop app), `AtomicBot-ai/atomic-engine` (Rust inference engine `strata-poly`) |
+| engine | `strata-poly`: automatic expert placement (hot experts cached on GPU), embedded MTP/BasinKV, custom Qwen4 CUDA kernels, KV compression |
+| KV | TurboQuant: 3-bit KV storage + 1-bit norm correction, ~4.3× smaller KV ([Google paper 2504.19874](https://arxiv.org/abs/2504.19874), independent [vLLM study](https://vllm.ai/blog/2026-05-11-turboquant)) |
+| license | Apache-2.0 (app), open source |
+| Windows binary | `atomic-engine-0.1.66-windows-x86_64-cuda13.zip`, 485 MB, `BUILD.json` lists archs **75, 86, 89, 120 + PTX** |
+| server | OpenAI-compatible, `localhost:1337/v1` |
+
+## What the benchmark actually shows
+
+They published a [CSV with one row per card/engine](https://github.com/AtomicBot-ai/atomic-engine/blob/main/docs/bench-results/2026-12-05-qwen4-35b-7-nvidia/results.csv), raw per-token logs, manifests with hashes, and their own limitations section. Conditions: seven rented vast.ai boxes, **same 31 GB AD-IQ3_S file** for Atomic Engine and llama.cpp (Strata used a different 28.7 GB file — they say so), whole card per engine, one cold and one warm request, 512 output tokens, temperature 0, thinking off.
+
+| card | Atomic Engine | llama.cpp default | llama.cpp MTP-2 | Strata | speedup vs default |
+|---|---:|---:|---:|---:|---:|
+| RTX 5090 32 GB | **417.2** | 206.7 | 291.6 | 283.8 | 2.02× |
+| RTX 4090 24 GB | **299.3** | 147.5 | 235.8 | 238.2 | 2.03× |
+| RTX 3090 24 GB | **221.3** | 118.3 | 178.8 | 191.2 | 1.87× |
+| RTX 4070 12 GB | 117.3 | 39.1 | 19.5 | **122.9** | 3.00× |
+| RTX 3060 12 GB | 77.8 | 24.9 | 23.6 | **83.5** | 3.12× |
+| **RTX 4060 Ti 8 GB** | **74.2** | 28.1 | 31.3 | 41.1 | **2.64×** |
+| RTX 4060 8 GB | **41.5** | 16.0 | 15.5 | — | 2.59× |
+
+For the 4060 Ti row: warm decode 74.2 vs 28.1, peak VRAM 7.12 GiB vs 6.57,
+peak host RSS 10.66 vs 11.66 GiB, **MTP acceptance 0.969** for Atomic Engine
+vs 0.726 for stock llama.cpp MTP-2, TTFT 0.059 vs 0.146 s. Same model hash.
+
+The 74 vs 28 claim checks out against their raw data. It is a real engine,
+and their methodology is better than most vendor posts — but it is a
+*single prompt* on rented boxes, warm request only, and the headline
+compares against **llama.cpp with default flags**; their own MTP-2 row is
+31.3, not 28.1.
+
+## Where the speed comes from
+
+1. **Embedded MTP with ~97% acceptance.** Stock MTP in our llama.cpp test got
+   −10% (10.0 vs 11.1 t/s), acceptance unmeasured; theirs accepts ~97% of
+   drafts. That alone explains most of the gap on decode.
+2. **Hot-expert placement.** They keep the experts the router actually picks
+   in VRAM and the rest in host RAM — the same lever as our `-ncmoe`, but
+   driven by an online usage profile (`--expert-profile`, written back after
+   each answer) instead of a static prefix of layers. Our split is static:
+   `-ncmoe N` means "first N layers on CPU", 40 layers → ncmoe 40 for all
+   host, 30 leaves 10 GPU layers (3.5 GB of experts).
+3. **Geometry and KV compression** (`q4_lite`, `BasinKV`, TurboQuant): their
+   engine declares `attention.compress_ratios` in the model; ours uses the
+   upstream f16/q8_0/q4_0 KV.
+
+## Honest comparison with our numbers
+
+Our Qwen4-35B-A3B measurements were on the **ggml-org Q4_K_M** (34.3 GB),
+not their AD-IQ3_S (31 GB):
+
+| | our box, RTX 5060 8 GB | their 4060 Ti 8 GB |
+|---|---:|---:|
+| file | ggml-org Q4_K_M 34.3 GB | AtomicChat AD-IQ3_S 31 GB |
+| decode | 9–15 t/s (16.8–20.5 GB RSS, 3.7–5.9 GB VRAM) | 74.2 t/s (10.7 GB RSS, 7.1 GB VRAM) |
+| prefill | 100–350 t/s | 0.059 s TTFT (80-token prompt) |
+| MTP | −10% (10.0 vs 11.1 t/s) | +2.6× with 97% acceptance |
+
+Not apples-to-apples: different quant, different engine, different prompt,
+one warm request on their side. The number that *is* comparable is their
+llama.cpp-v1.1.1 default row: 28.1 t/s on a 4060 Ti with the same file —
+our best on a 5060 with a heavier quant is 15.5 t/s at 35k depth, so the
+gap is real, but not the 8× the headline suggests.
+
+## Compatibility test on our hardware
+
+Downloaded the Windows CUDA13 release: 485 MB, `strata-poly.exe` 176 MB.
+`BUILD.json` includes sm_120 and PTX, so unlike **moex** (fatbin sm_75,
+decode crashed on our RTX 5060) this binary is built for our card.
+
+Trying it on **our** model file:
+
+```
+strata-poly: Qwen4 CUDA fast enabled (automatic experts,
+             kernel defaults unavailable for this layout)
+Qwen4 CUDA: model geometry q4_lite, main build geometry flash_next
+strata-poly: bad attention.compress_ratios
+```
+
+The prebuilt is compiled for the `flash_next` geometry; our GGUF declares
+`q4_lite`. Their benchmark binary was a source build with
+`-DSTRATA_GEOMETRY=q4_lite`. So their engine **needs their own quant** to
+run here — downloading AD-IQ3_S (2 shards, ~25–31 GB) for the live A/B.
+
+## What we should take from this
+
+1. **Online expert profiling**, not a static layer prefix. That is the
+   concrete engineering idea worth porting: count which experts the router
+   picks, keep the hot set resident, evict the rest. MINERVA's `-ncmoe`
+   already has the VRAM/host split; it needs a usage profile to move the
+   split.
+2. **MTP acceptance is a measurement, not a flag.** We measured −10% because
+   we never checked acceptance. Their 97% comes from a trained multi-step
+   head; ours had 72–75% in their llama.cpp rows.
+3. **TurboQuant KV** (3-bit storage, K+V, ~4.3× smaller) is directly
+   relevant to our context plan: at 1M our q4_0 KV costs 5 GB, and their
+   equivalent would be ~2 GB. The algorithm is public (Google paper + vLLM
+   study), so it is a legitimate thing to evaluate for MINERVA.
+4. **Do not compare our Q4_K_M decode to their 2-bit headline.** Their own
+   apples-to-apples baseline with stock llama.cpp is 28 t/s; use that line.
