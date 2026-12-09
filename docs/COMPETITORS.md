@@ -93,7 +93,37 @@ strata-poly: bad attention.compress_ratios
 The prebuilt is compiled for the `flash_next` geometry; our GGUF declares
 `q4_lite`. Their benchmark binary was a source build with
 `-DSTRATA_GEOMETRY=q4_lite`. So their engine **needs their own quant** to
-run here — downloading AD-IQ3_S (2 shards, ~25–31 GB) for the live A/B.
+run here — we downloaded AD-IQ3_S (2 shards, 31.09 GB).
+
+## Live run on our RTX 5060 with their quant and their prebuilt binary
+
+`strata-poly` is driven by token IDs (`--tokens ID,... --max-new N`);
+there is no HTTP listener in the release. Prompt IDs were taken straight
+from the GGUF vocab (18 tokens; the model continued coherently: *"The game
+should be playable in a browser, with a clear game area,"*):
+
+| run | prompt | decode | experts from VRAM | CPU expert time | swapped in |
+|---|---:|---:|---:|---:|---:|
+| default window | 18 tok @ 0.6 t/s | **5.72 t/s** | 65.8% | 232.8 ms/token | 1749 |
+| `--window 4` | 18 tok @ 13.1 t/s | **3.98 t/s** | 61.4% | 169.9 ms/token | 1682 |
+
+Engine load 2.6 s, 1644 of 10496 routed experts in VRAM (2.3 GiB), 11 CPU
+threads, VRAM ~6.1/7.1 GiB used, free ~1.0 GiB. Forcing an MTP window made
+it **slower**, not faster: the CPU expert path is the bottleneck and drafts
+touch more experts.
+
+**We did not reproduce 74 t/s.** This is not a debunk: their 74.2 came from
+a *source build at `d4e2ec90f` with `-DSTRATA_GEOMETRY=q4_lite`*, an 80-token
+chat-template prompt, 512 output tokens and one warm request; the prebuilt
+`v0.1.66-r5` we tested is a different revision (`c76f573d7`) and their own
+README explicitly excludes the prebuilt release from that table. Our prompt
+was a bare 18-token stream without the chat template, so MTP acceptance
+(0.969 in their run) was not engaged the same way. No local nvcc, so their
+exact q4_lite source build was not produced here.
+
+Verdict: their engine is real, their published benchmark is unusually
+transparent and the claim checks out *in their data*; our hardware + their
+prebuilt + a synthetic prompt did not reproduce the headline number.
 
 ## What we should take from this
 
