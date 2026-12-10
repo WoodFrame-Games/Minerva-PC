@@ -122,8 +122,30 @@ was a bare 18-token stream without the chat template, so MTP acceptance
 exact q4_lite source build was not produced here.
 
 Verdict: their engine is real, their published benchmark is unusually
-transparent and the claim checks out *in their data*; our hardware + their
-prebuilt + a synthetic prompt did not reproduce the headline number.
+transparent and the claim checks out *in their data*. With a clean card it
+also reproduces on ours — see the clean head-to-head below.
+
+## Чистый head-to-head (игра выключена, 10.12.2026)
+
+Тот же файл AD-IQ3_S, тот же бокс, 128 новых токенов, VRAM свободна
+(~0.8 ГБ до старта). Это замер, которого не хватало в предыдущей таблице:
+
+| | decode | RSS | commit | VRAM | MTP |
+|---|---:|---:|---:|---:|---|
+| Atomic Engine prebuilt | **47.08** | 10591 | 7431 | 6033 | 56/86 = 65% |
+| MINERVA (llama.cpp tuned) | 15.7 | 11035 | 4523 | 3312 | — |
+
+**Ровно 3.0×** — совпадает с их диапазоном 2.64–3.1×. Заголовок поста
+воспроизводится на нашей машине, если дать движку всю карту. Разница с их
+74.2 — сборка (у них `q4_lite` из сорсов, у нас пребилд `flash_next`) и
+промпт (у них 80 токенов с чат-шаблоном, у нас 18 голых), а не раздутые цифры.
+
+Плата за скорость: VRAM 6.0 ГБ и commit 7.4 ГБ против наших 3.3/4.5. Они
+покупают декод экспертно-кэшем, а не бесплатным алгоритмом. RSS почти
+одинаков (10.6 против 11.0 ГБ).
+
+Наш Q4_K_M их пребилд не грузит (`bad attention.compress_ratios`) — сравнить
+«на своём файле» в обе стороны без их кванта нельзя.
 
 ## Сравнение с MINERVA на этой машине
 
