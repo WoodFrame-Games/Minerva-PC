@@ -9,6 +9,12 @@ models in `C:\Work\gguf\whisper`. Sample: `samples/jfk.wav`, 11 s of speech.
 |---|---:|---:|---|
 | base.en | 141 MB | **0.75 s** | "And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country." |
 | small.en | 465 MB | **2.13 s** | "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country." (with punctuation) |
+| large-v3-turbo (`-l auto`) | 1549 MB | **16.73 s** | "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country." |
+
+large-v3-turbo is ~8x slower than small on this box because the whisper.cpp
+build is CPU-only; base/small are usable interactively, large wants a
+Vulkan/CUDA build. `-l auto` had only English audio to judge, so the
+detection itself was not exercised on another language.
 
 Both exact on this clip. base is 2.8x faster; small adds punctuation.
 Whisper runs on whisper.cpp only - MINERVA/llama.cpp does not run whisper
