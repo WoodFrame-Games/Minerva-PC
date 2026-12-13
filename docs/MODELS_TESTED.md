@@ -16,6 +16,22 @@ build is CPU-only; base/small are usable interactively, large wants a
 Vulkan/CUDA build. `-l auto` had only English audio to judge, so the
 detection itself was not exercised on another language.
 
+### GPU rebuild (13.12.2026)
+
+Built `build-vulkan` with `-DGGML_VULKAN=ON` (same msys2 gcc + glslc as
+llama.cpp's Vulkan build), binary at
+`C:\Work\whisper.cpp\build-vulkan\bin\whisper-cli.exe`.
+
+| audio | CPU build | Vulkan build | speedup |
+|---|---:|---:|---:|
+| 11 s (jfk.wav) | 16.73 s | 13.25 s | 1.3x |
+| 88 s (8 x jfk) | 53.36 s | **4.32 s** | **12.4x** |
+
+At 88 s the Vulkan build runs ~20x faster than realtime; the 11 s clip is
+dominated by loading the 1.5 GB model, not by decoding. Measured during a
+Vulkan run: VRAM delta 1906 MB, peak RSS 662 MB, commit 2453 MB. Transcripts
+are identical between builds.
+
 Both exact on this clip. base is 2.8x faster; small adds punctuation.
 Whisper runs on whisper.cpp only - MINERVA/llama.cpp does not run whisper
 architectures, so there is no MINERVA-vs-llama comparison for it.
