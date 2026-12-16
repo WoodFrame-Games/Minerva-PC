@@ -75,6 +75,29 @@ class Reader:
         raise ValueError(f"unknown GGUF value type {vtype}")
 
 
+_SPLIT_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$")
+
+
+def total_size_mb(path: Path) -> float:
+    """Size of the whole model, split GGUFs included.
+
+    A sharded release is a set of sibling files; only the first carries the
+    metadata, so reading just that file reported 5 MB for an 82.5 GB model
+    and every memory plan built on it was nonsense.
+    """
+    match = _SPLIT_RE.match(path.name)
+    if match:
+        stem, _, count, ext = match.groups()
+        total = 0
+        for i in range(1, int(count) + 1):
+            shard = path.parent / f"{stem}-{i:05d}-of-{count}{ext}"
+            if shard.is_file():
+                total += shard.stat().st_size
+        if total:
+            return round(total / 1024 / 1024, 1)
+    return round(path.stat().st_size / 1024 / 1024, 1)
+
+
 def analyze(path: str | Path) -> dict:
     path = Path(path).expanduser()
     if not path.is_file():
@@ -144,7 +167,7 @@ def analyze(path: str | Path) -> dict:
     ctx = int(kv.get(p + "context_length", 0) or 0)
     raw_ftype = kv.get("general.file_type")
     file_type = (int(raw_ftype) & ~FTYPE_GUESSED) if raw_ftype is not None else None
-    size_mb = round(path.stat().st_size / 1024 / 1024, 1)
+    size_mb = total_size_mb(path)
 
     if layer_types:
         kv_layers = sum(1 for t in layer_types

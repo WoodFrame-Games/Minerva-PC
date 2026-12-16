@@ -150,6 +150,9 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--ctx-prefer", choices=["context", "quality"],
                     default="context",
                     help="--ctx-ladder: biggest context, or finest codec")
+    pc.add_argument("--allow-oversubscribe", action="store_true",
+                    help="run rungs even when they do not fit the free RAM "
+                         "(deliberate stress test; the host guard is skipped)")
 
     v = sub.add_parser("validate", help="MINERVA 2.0 validation suite")
     v.add_argument("mode", choices=["samectx", "models", "quality",
@@ -371,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
             speed_slack=args.speed_slack,
             ctx_ladder=args.ctx_ladder, ctx_max=args.ctx_max,
             ctx_prefer=args.ctx_prefer,
+            allow_oversubscribe=args.allow_oversubscribe,
         )
         if result["accepted"]:
             a = result["accepted"]

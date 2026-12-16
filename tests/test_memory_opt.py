@@ -164,5 +164,25 @@ class MoePlanTests(unittest.TestCase):
         self.assertFalse(any(c.cpu_moe for c in ladder))
 
 
+class SplitSizeTests(unittest.TestCase):
+    def test_split_gguf_size_is_the_sum_of_shards(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            sizes = [5, 49, 33]
+            for i, mb in enumerate(sizes, start=1):
+                (root / f"model-{i:05d}-of-00003.gguf").write_bytes(
+                    b"\0" * (mb * 1024 * 1024))
+            got = gguf.total_size_mb(root / "model-00001-of-00003.gguf")
+        self.assertAlmostEqual(got, 87.0, places=1)
+
+    def test_single_file_size(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "one.gguf"
+            p.write_bytes(b"\0" * (2 * 1024 * 1024))
+            self.assertAlmostEqual(gguf.total_size_mb(p), 2.0, places=1)
+
+
 if __name__ == "__main__":
     unittest.main()

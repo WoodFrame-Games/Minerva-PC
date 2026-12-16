@@ -416,6 +416,7 @@ def optimize(model: str, *, bin_path: str, prompt: str,
              ctx_ladder: bool = False,
              ctx_max: int | None = None,
              ctx_prefer: str = "context",
+             allow_oversubscribe: bool = False,
              verbose: bool = True) -> dict:
     """Select the cheapest config that answers within the budget.
 
@@ -508,6 +509,10 @@ def optimize(model: str, *, bin_path: str, prompt: str,
         need_mb = pred + HOST_GUARD_MB
         avail_now = sysinfo.memory_mb()["available_mb"]
         allowed, why = host_guard(pred, avail_now)
+        if allow_oversubscribe and not allowed:
+            # a deliberate stress test: the caller knows the model is bigger
+            # than RAM and wants the mmap run anyway
+            allowed, why = True, why + " (oversubscribe allowed)"
         if not allowed:
             attempts.append({
                 "label": cand.label(), "predicted_mb": round(pred, 1),

@@ -98,6 +98,33 @@ expert reads, of which roughly 1.1 GB would come from disk - fractions of a
 token per second, but not zero. UD-IQ1_S is the file to try if it is ever
 tried.
 
+### Measured: ran it
+
+UD-IQ1_S downloaded (82.5 GB, 3 shards) and run at ctx 2048, short prompt:
+
+| run | placement | RSS | commit | VRAM | decode |
+|---|---|---:|---:|---:|---:|
+| `llama-cli` CPU | `-ngl 0 -lm mmap`, b32/ub32, 16 out | 22554 | 3234 | 1952 | **0.5 t/s** |
+| `llama-cli` auto | auto-fit, q8_0 KV, 8 out | 21001 | 7522 | 6082 | 0.9 t/s |
+| MINERVA `pc tune` (budget) | ctx 256, f16, CPU, mmap, 4 out | 18911 | 7424 | 1952 | **0.6 t/s** |
+| MINERVA `-ngl 99 -cmoe` | b64/ub64 | - | - | - | VRAM allocation failed |
+
+It runs: 82.5 GB of weights against 32 GB of RAM, ~2 s per token, RSS
+peaking at 22.5 GB - the untouched expert pages stay on disk. Not 0.1 token
+per hour; about 1800 tokens per hour.
+
+`pc tune` tried 19 rungs, rejected 18 (job-object cap or VRAM), accepted
+the last: ctx 256, f16 KV, no GPU, mmap, 0.6 t/s, 18.9 GB peak RSS. The GPU
+rungs died allocating compute buffers - the dense part plus a prefill batch
+does not fit an 8 GB card.
+
+**Bug found and fixed in that run**: the tuner printed `weights=5MB`,
+because `gguf.analyze` read only the shard it was given (the 5 MB metadata
+shard) and every memory decision was built on that. `gguf.analyze` now sums
+the sibling shards (`total_size_mb`): 76.9 GiB for this model. With the
+honest size the host guard refuses such rungs by default;
+`pc tune --allow-oversubscribe` exists for deliberate stress runs.
+
 
 `deepseek-ai/DeepSeek-V4-Pro`: **1,598,839,674,782 parameters** (1.6T),
 `deepseek_v4`, 61 layers, 384 routed experts with 6 active, hidden 7168,
