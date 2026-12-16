@@ -66,7 +66,38 @@ Answer (correct on both counts): LoRa traffic on 868.100 and 868.300 MHz,
 868.100 with steady 38-41 B payloads; 433.920 and 915.000 silent. Next
 frequency: **868.300 MHz**, same band, already decoded 22 B.
 
-## DeepSeek-V4-Pro (1.6T): sizes only
+## DeepSeek-V4-Flash (291B): the light one
+
+`deepseek-ai/DeepSeek-V4-Flash`: **290,944,616,402 parameters** (291B),
+`deepseek_v4`, 43 layers, 256 routed experts with 6 active, hidden 4096,
+MLA with 1 KV head, 1M context. FP8 release with FP4 experts, repo
+storage 159.6 GB.
+
+| quant | size |
+|---|---:|
+| UD-IQ1_S | **82.5 GB** |
+| UD-IQ1_M | 86.9 GB |
+| UD-IQ2_M / IQ2_XXS | 90.9 GB |
+| UD-IQ3_XXS | 104.2 GB |
+| UD-IQ3_S | 116.1 GB |
+| UD-IQ4_XL | 136.7 GB |
+| Q4_K | 164.6 GB |
+
+The whole V4 family on one scale (smallest GGUF):
+
+| model | params | min quant | vs this box (40 GB) |
+|---|---:|---:|---:|
+| V4-Flash | 291B | 82.5 GB | 2.1x |
+| V4.1-Flash | 763B | 233 GB | 5.8x |
+| V4-Pro | 1599B | 569 GB | 14x |
+
+V4-Flash is the only one that is even arguable here: 82.5 GB on a 233 GB
+disk, streamed through mmap against 32 GB of page cache (39% hit rate).
+Per token it touches 6 of 256 experts across 43 layers, about 1.9 GB of
+expert reads, of which roughly 1.1 GB would come from disk - fractions of a
+token per second, but not zero. UD-IQ1_S is the file to try if it is ever
+tried.
+
 
 `deepseek-ai/DeepSeek-V4-Pro`: **1,598,839,674,782 parameters** (1.6T),
 `deepseek_v4`, 61 layers, 384 routed experts with 6 active, hidden 7168,
