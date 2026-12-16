@@ -125,6 +125,28 @@ the sibling shards (`total_size_mb`): 76.9 GiB for this model. With the
 honest size the host guard refuses such rungs by default;
 `pc tune --allow-oversubscribe` exists for deliberate stress runs.
 
+### Making it faster: the speed sweep
+
+| config | VRAM | decode |
+|---|---:|---:|
+| CPU only, t8/tb16, b32/ub32 | 1952 | 0.5 |
+| CPU only, **t16**, b32/ub32 | 1910 | 0.5 |
+| `-ngl 99 -cmoe`, b32/ub32 | - | fails: compute buffers |
+| `-ngl 99 -ncmoe 38`, b32/ub32 | - | fails: compute buffers |
+| engine auto-fit, b512/ub512 | 6089 | 2.1 |
+| engine auto-fit, repeat | 6077 | 2.2 |
+| engine auto-fit, **b2048/ub2048, tb16** | 6087 | **2.7** |
+| engine auto-fit, t12/tb12 | 6228 | 2.4 |
+
+5.4x over the first CPU point. The winner is letting llama.cpp's own
+fitter place layers by real VRAM with a large prefill batch: 2.7 t/s,
+RSS ~21 GB, ~9700 tokens/hour.
+
+Why MINERVA did not find it: its ladder always passed an explicit `-ngl`,
+and a user-set `-ngl` makes the engine's fitter abort, after which the
+layers spill and the job-object cap kills the run. `build_ladder` now
+starts with an auto-fit rung (no `-ngl` at all).
+
 
 `deepseek-ai/DeepSeek-V4-Pro`: **1,598,839,674,782 parameters** (1.6T),
 `deepseek_v4`, 61 layers, 384 routed experts with 6 active, hidden 7168,

@@ -128,9 +128,11 @@ class MoePlanTests(unittest.TestCase):
         ladder = pc_autotune.build_ladder(self.info, 16, gpu=True,
                                           max_ctx=2048)
         self.assertTrue(ladder)
-        self.assertTrue(ladder[0].cpu_moe)
-        self.assertEqual(ladder[0].gpu, 40)
+        # the engine's own fitter is tried first: no -ngl on that rung
+        self.assertEqual(ladder[0].gpu, 0)
         self.assertTrue(ladder[0].mmap)
+        self.assertIn("auto-fit", ladder[0].why)
+        self.assertTrue(any(c.cpu_moe for c in ladder))
 
     def test_moe_rung_count_follows_vram(self):
         # deterministic: the room is given, not read from the live card

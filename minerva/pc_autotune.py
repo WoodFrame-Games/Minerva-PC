@@ -343,6 +343,14 @@ def build_ladder(info: dict, cores: int, *, threads: int | None = None,
         moe = _moe_candidates(info, max_ctx, t, raw_vram)
         if moe:
             ladder[0:0] = moe
+        # Let the engine's own fitter decide (no -ngl at all). Its placement
+        # is greedy by real VRAM and beats explicit prefixes on files larger
+        # than RAM: measured on DeepSeek-V4-Flash (82.5 GB, 32 GB RAM),
+        # auto-fit + big batch 2.7 t/s vs 0.5-0.6 for our fixed rungs.
+        ladder.insert(0, Candidate(
+            max_ctx, "f16", mmap=True, batch=min(2048, max_ctx),
+            ubatch=min(2048, max_ctx), threads=t,
+            why="engine auto-fit (no -ngl)"))
     if commit_budget_mb is not None:
         # the commit plan first: mmap, device KV, host KV by codec fit,
         # then the shrunk-context fallback of the same shape
