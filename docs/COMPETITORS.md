@@ -209,3 +209,21 @@ KV от TurboQuant. Что **не** забирать: их квант без и�
    study), so it is a legitimate thing to evaluate for MINERVA.
 4. **Do not compare our Q4_K_M decode to their 2-bit headline.** Their own
    apples-to-apples baseline with stock llama.cpp is 28 t/s; use that line.
+
+## Live re-check (15.12.2026)
+
+What is installed on the box right now, checked by running it:
+
+| runtime | version | model | measured | notes |
+|---|---|---|---|---|
+| Ollama | 0.40.22 | qwen2.5:1.5b Q4 | **206.5 t/s** decode (256 tok, warm) | 7.6 s cold load; far above the 79.4 recorded earlier, so the old number was under-loaded or CPU |
+| Magnitude | 0.3.35 | Liquid LFM3 1.7B QAD-Q4_0 | not measured | service Ready on 127.0.0.1:10100, but the model sat at Loading for minutes and 10100 serves the web UI, not an OpenAI endpoint |
+| Atomic Engine | strata-poly 0.1.66 | none left | not measured | the AD-IQ3_S quant was deleted in the cleanup; the engine only loads its own geometry |
+| llama.cpp stock | 1579b0254 | Qwen3-4B Q4_K_M | 111.9 t/s decode, 2531 MB RSS | |
+| MINERVA | same build | Qwen3-4B Q4_K_M | 113.8 t/s, 2616 MB RSS | parity at f16 KV; q8_0 KV costs 18% at 4B |
+| koboldcpp / llamafile / moex | - | - | not re-checkable | binaries deleted; earlier numbers stand (80 / 206 / crash on sm_120) |
+
+Short version: on this box, for a model that fits, the mainstream runtimes
+land in the same 100-250 t/s band. The differences that matter are memory
+behaviour and model-format support, not raw speed.
+
