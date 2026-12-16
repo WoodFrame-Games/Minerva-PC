@@ -70,22 +70,35 @@ frequency: **868.300 MHz**, same band, already decoded 22 B.
 
 122.1B params, 10B active per token, 48 layers (12 with a KV cache),
 256 experts with 8 active + shared. RTX 5060 8 GB, 32 GB RAM, ctx 2048,
-batch 128/128, short prompt, mmap.
+short prompt, mmap. All n=32 unless noted.
 
-| placement | n | RSS | commit | VRAM | prefill | decode | wall |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `-ngl 99 -cmoe` (all experts host) | 8 | 13597 | 5542 | 4224 | 0.6 | **1.2** | 53 s |
-| `-ngl 99 -ncmoe 44` (4 expert layers on GPU) | 32 | 19774 | 8292 | 7028 | 4.6 | **1.7** | 29 s |
+| config | batch/ub, threads | RSS | commit | VRAM | prefill | decode |
+|---|---|---:|---:|---:|---:|---:|
+| stock llama.cpp, auto-fit, f16 KV | 512/512, 8/8 | 18881 | 7339 | 6099 | 8.3 | **7.8** |
+| stock llama.cpp, repeat | 512/512, 8/8 | 18847 | 7340 | 6173 | 9.7 | **8.3** |
+| MINERVA flags, auto-fit, q8_0 KV | 512/512, 8/8 | 19300 | 7431 | 6102 | 8.6 | 3.7 |
+| MINERVA `-ncmoe 44`, q8_0 KV | 128/128, 8/16 | 19774 | 8292 | 7028 | 4.6 | 1.7 |
+| MINERVA `-ncmoe 44`, f16 KV | 128/128, 8/16 | 20053 | 8233 | 6681 | 7.0 | 5.3 |
+| MINERVA `-cmoe` (all experts host), q8_0 KV | 128/128, 8/16 | **13597** | **5542** | **4224** | 0.6 | 1.2 (n=8) |
 
-The 0.1-token-per-hour expectation did not happen: a 36.5 GB file on a
-32 GB box runs at 1.2-1.7 t/s. The reason is MoE sparsity plus demand
-paging - only 8 of 256 experts are touched per token, and mmap keeps the
-untouched pages on disk, so RSS peaked at 19.8 GB, not 36.5. The cost is
-latency and disk traffic, not a hard wall.
+Readings:
+* The 0.1-token-per-hour expectation did not happen: a 36.5 GB file on a
+  32 GB box runs at 1.2-8.3 t/s. MoE sparsity plus demand paging - only 8 of
+  256 experts are touched per token, and mmap keeps the untouched pages on
+  disk, so RSS peaked at 20.1 GB, not 36.5. The cost is latency and disk
+  traffic, not a hard wall.
+* **q8_0 KV is expensive on this model**: at identical placement it costs
+  2.2x decode (8.3 -> 3.7), and with the manual split 3.1x (5.3 -> 1.7).
+  Unlike Qwen4, where the cache is K-only and small, here the attention path
+  with quantized KV is on the critical path. Do not use it here.
+* Stock auto-fit beat the manual layer split (8.3 vs 5.3 at f16 KV):
+  the fitter packs expert layers better than a prefix split on this file.
+* MINERVA's win on this model is memory, not speed: the `-cmoe` point runs
+  at 13.6 GB RSS / 5.5 GB commit against stock's 18.8 / 7.3.
 
-Not done here: a long-context or long-generation run (the page set grows
-with every token), and a comparison against the 35B-A3B on the same
-prompt. Both are cheap to add now that the file is local.
+Magnitude could not be compared: its CLI only runs models from its own or
+Ollama's model store (`models list/show` take IDs, not a local GGUF path),
+so our 122B file would have to be re-downloaded into it.
 
 
 `gigachat-native` refused to start at 16:43: the host guard needs
