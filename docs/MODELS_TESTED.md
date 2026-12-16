@@ -66,7 +66,27 @@ Answer (correct on both counts): LoRa traffic on 868.100 and 868.300 MHz,
 868.100 with steady 38-41 B payloads; 433.920 and 915.000 silent. Next
 frequency: **868.300 MHz**, same band, already decoded 22 B.
 
-## DeepSeek-V4.1-Flash (763B): sizes only, not runnable here
+## DeepSeek-V4-Pro (1.6T): sizes only
+
+`deepseek-ai/DeepSeek-V4-Pro`: **1,598,839,674,782 parameters** (1.6T),
+`deepseek_v4`, 61 layers, 384 routed experts with 6 active, hidden 7168,
+MLA with 1 KV head, 1M context. HF release is FP8 with FP4 experts; repo
+storage 864.8 GB.
+
+| quant | size | repo |
+|---|---:|---|
+| Q2_K | **569.4 GB** | DevQuasar |
+| Q2_K-XL | 574.1 GB | teamblobfish |
+| Q3_K_M | 748.4 GB | DevQuasar |
+| UD-Q4_K_XL | 849.7 GB | unsloth (0813) |
+| Q4_K_M | 950.9 GB | DevQuasar |
+| Q5_K_M | 1115.6 GB | DevQuasar |
+| Q8_0 | **1671.8 GB** | teamblobfish |
+
+The smallest quant is 569 GB, about 14x what this box has in RAM+VRAM
+(40 GB) and 2.4x the free disk (233 GB). Not a slow run - a different
+machine class: Q2_K wants ~640 GB of memory to hold the weights.
+
 
 `deepseek-ai/DeepSeek-V4.1-Flash` (also the -1017 / -1214 snapshots):
 **763,205,315,794 parameters**, `deepseek_v41`, 40 layers, 384 routed experts
