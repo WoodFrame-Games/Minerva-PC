@@ -66,7 +66,36 @@ Answer (correct on both counts): LoRa traffic on 868.100 and 868.300 MHz,
 868.100 with steady 38-41 B payloads; 433.920 and 915.000 silent. Next
 frequency: **868.300 MHz**, same band, already decoded 22 B.
 
-## Qwen3.5-122B-A10B UD-IQ2_M (36.5 GB) - the "very large model" stress test
+## DeepSeek-V4.1-Flash (763B): sizes only, not runnable here
+
+`deepseek-ai/DeepSeek-V4.1-Flash` (also the -1017 / -1214 snapshots):
+**763,205,315,794 parameters**, `deepseek_v41`, 40 layers, 384 routed experts
+with 6 active + 1 shared, MLA with 1 KV head, 1M context. The HF release is
+FP8 with FP4 experts; repo storage 510 GB.
+
+GGUF quants (unsloth, 1214 snapshot):
+
+| quant | size |
+|---|---:|
+| UD-IQ1_S | 233.0 GB |
+| UD-IQ1_M | 250.4 GB |
+| UD-IQ2_XXS | 300.5 GB |
+| UD-Q2_K_XL | 334.8 GB |
+| UD-IQ3_XXS | 394.7 GB |
+| UD-IQ3_S | 423.6 GB |
+| UD-Q3_K_XL | 491.2 GB |
+| UD-Q4_K_XL | 506.9 GB |
+| Q8_0 | 514.5 GB |
+| BF16 | 698.8 GB |
+
+Our llama.cpp lists `deepseek41`, so the file would load - but the smallest
+quant is 233 GB against 40 GB of RAM+VRAM here, and 233 GB is exactly what the
+disk has free. Per token, 6 of 384 experts across 40 layers are touched, about
+3.6 GB of random reads; with a 32 GB page cache over a 233 GB working set the
+hit rate is ~13%, so the honest expectation is seconds per token, not tokens
+per second. This is the model class where "0.1 token per hour" finally becomes
+plausible.
+
 
 122.1B params, 10B active per token, 48 layers (12 with a KV cache),
 256 experts with 8 active + shared. RTX 5060 8 GB, 32 GB RAM, ctx 2048,
