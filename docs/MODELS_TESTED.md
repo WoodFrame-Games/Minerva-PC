@@ -66,7 +66,27 @@ Answer (correct on both counts): LoRa traffic on 868.100 and 868.300 MHz,
 868.100 with steady 38-41 B payloads; 433.920 and 915.000 silent. Next
 frequency: **868.300 MHz**, same band, already decoded 22 B.
 
-## Provider state
+## Qwen3.5-122B-A10B UD-IQ2_M (36.5 GB) - the "very large model" stress test
+
+122.1B params, 10B active per token, 48 layers (12 with a KV cache),
+256 experts with 8 active + shared. RTX 5060 8 GB, 32 GB RAM, ctx 2048,
+batch 128/128, short prompt, mmap.
+
+| placement | n | RSS | commit | VRAM | prefill | decode | wall |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `-ngl 99 -cmoe` (all experts host) | 8 | 13597 | 5542 | 4224 | 0.6 | **1.2** | 53 s |
+| `-ngl 99 -ncmoe 44` (4 expert layers on GPU) | 32 | 19774 | 8292 | 7028 | 4.6 | **1.7** | 29 s |
+
+The 0.1-token-per-hour expectation did not happen: a 36.5 GB file on a
+32 GB box runs at 1.2-1.7 t/s. The reason is MoE sparsity plus demand
+paging - only 8 of 256 experts are touched per token, and mmap keeps the
+untouched pages on disk, so RSS peaked at 19.8 GB, not 36.5. The cost is
+latency and disk traffic, not a hard wall.
+
+Not done here: a long-context or long-generation run (the page set grows
+with every token), and a comparison against the 35B-A3B on the same
+prompt. Both are cheap to add now that the file is local.
+
 
 `gigachat-native` refused to start at 16:43: the host guard needs
 ~21386 MB free for the 1M-capable plan and only 20539 MB was available.
